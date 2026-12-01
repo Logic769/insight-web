@@ -14,6 +14,14 @@ const router = useRouter()
 const route = useRoute()
 const auth = useAuthStore()
 
+/** 是否为「管理员登录」入口（/admin-login），复用同一套表单 */
+const isAdminEntry = computed(() => route.name === 'admin-login')
+
+const pageTitle = computed(() => (isAdminEntry.value ? '管理员登录' : '政策情报与项目申报智能助手'))
+const pageSubtitle = computed(() =>
+  isAdminEntry.value ? '请使用管理员账号登录管理控制台' : '请登录后进入系统',
+)
+
 const formRef = ref<FormInstance>()
 const form = reactive({ username: '', password: '' })
 const submitting = ref(false)
@@ -68,7 +76,16 @@ async function handleSubmit(): Promise<void> {
       if (result.reason === 'locked') startTimer()
       return
     }
-    const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/'
+
+    // 管理员入口：非管理员账号登录成功后立即清会话，不放进后台
+    if (isAdminEntry.value && !auth.isAdmin) {
+      await auth.logout()
+      formError.value = '该账号没有管理员权限，请使用管理员账号登录'
+      return
+    }
+
+    const fallback = isAdminEntry.value ? '/admin' : '/'
+    const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : fallback
     router.replace(redirect)
   } catch (error) {
     formError.value =
@@ -77,6 +94,11 @@ async function handleSubmit(): Promise<void> {
     submitting.value = false
   }
 }
+
+// 切换普通/管理员入口时清掉上一次的错误提示
+watch(isAdminEntry, () => {
+  formError.value = ''
+})
 
 // 锁定期间启动倒计时，解锁后自动停掉
 watch(
@@ -103,8 +125,8 @@ onBeforeUnmount(stopTimer)
             <rect x="10" y="30" width="14" height="3" rx="1.5" fill="#ffffff" opacity="0.45" />
           </svg>
         </span>
-        <h1 class="login__title">政策情报与项目申报智能助手</h1>
-        <p class="login__subtitle">请登录后进入系统</p>
+        <h1 class="login__title">{{ pageTitle }}</h1>
+        <p class="login__subtitle">{{ pageSubtitle }}</p>
       </header>
 
       <el-form
@@ -169,6 +191,16 @@ onBeforeUnmount(stopTimer)
           （连续 {{ MAX_LOGIN_ATTEMPTS }} 次失败将锁定 {{ LOCK_DURATION_MS / 60000 }} 分钟）
         </span>
       </p>
+
+      <!-- 右上角小入口：管理员账号登录 -->
+      <div class="login__foot">
+        <RouterLink v-if="!isAdminEntry" class="login__admin-entry" :to="{ name: 'admin-login' }">
+          管理员登录
+        </RouterLink>
+        <RouterLink v-else class="login__admin-entry" :to="{ name: 'login' }">
+          ← 返回普通登录
+        </RouterLink>
+      </div>
     </el-card>
   </div>
 </template>
@@ -246,6 +278,26 @@ onBeforeUnmount(stopTimer)
   display: block;
   margin-top: var(--space-1);
   color: var(--color-text-disabled);
+}
+
+/* 管理员小入口：低调地放在卡片底部右侧 */
+.login__foot {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: var(--space-2);
+}
+
+.login__admin-entry {
+  color: var(--color-text-disabled);
+  font-size: var(--font-size-xs);
+  text-decoration: none;
+  padding: 2px 4px;
+  transition: color 0.16s ease;
+}
+
+.login__admin-entry:hover {
+  color: var(--color-primary);
+  text-decoration: underline;
 }
 
 @media (max-width: 768px) {

@@ -12,3 +12,6 @@ coverage
 !.vscode/tasks.json
 deploy/certs/*.pem
 deploy/certs/*.key
+# 端到端测试产物（本地生成，不入库）
+screenshots/e2e-*.png
+screenshots/local-login.png

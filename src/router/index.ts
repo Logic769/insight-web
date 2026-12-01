@@ -20,6 +20,13 @@ const routes: RouteRecordRaw[] = [
     meta: { title: '登录', public: true, hideNav: true },
   },
   {
+    // 登录页右下角的「管理员登录」小入口，复用同一个登录组件
+    path: '/admin-login',
+    name: 'admin-login',
+    component: () => import('@/views/LoginView.vue'),
+    meta: { title: '管理员登录', public: true, hideNav: true },
+  },
+  {
     path: '/',
     name: 'home',
     component: () => import('@/views/HomeView.vue'),
@@ -87,9 +94,13 @@ router.beforeEach((to) => {
     return { name: 'login', query: { redirect: to.fullPath } }
   }
 
-  // 已登录还想去登录页 -> 直接进首页
+  // 已登录还想去登录页 -> 直接进对应首页
   if (to.name === 'login' && auth.isLoggedIn) {
     return { name: 'home' }
+  }
+  // 已登录访问管理员登录入口 -> 管理员进控制台，普通用户回首页
+  if (to.name === 'admin-login' && auth.isLoggedIn) {
+    return auth.isAdmin ? { name: 'admin' } : { name: 'home' }
   }
 
   // 角色权限：声明了 meta.roles 的路由，用户角色不在其中就跳 403

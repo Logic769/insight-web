@@ -20,7 +20,7 @@ export function useNarrowViewport(query = MOBILE_QUERY) {
   }
 
   function onResize(): void {
-    isNarrow.value = window.innerWidth <= 768
+    isNarrow.value = read()
   }
 
   isNarrow.value = read()

@@ -22,7 +22,10 @@ const stopPending = onPendingChange((count) => {
 })
 
 /** 任意接口返回 401 时统一清会话并回登录页，保留原目标便于登录后跳回 */
-function handleUnauthorized(): void {
+function handleUnauthorized(event: Event): void {
+  const detail = (event as CustomEvent<{ token?: string } | undefined>).detail
+  // 只作废发出该请求的会话：旧 token 的迟到 401 不能踢掉后来登录的新会话
+  if (detail && typeof detail.token === 'string' && detail.token !== auth.token) return
   auth.clearSession()
   if (route.name !== 'login') {
     void router.replace({ name: 'login', query: { redirect: route.fullPath } })

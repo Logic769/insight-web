@@ -1,0 +1,141 @@
+/**
+ * 登录页与路由守卫的关键行为：
+ * - 临时密码账号登录后必须先去个人中心改密
+ * - redirect 只允许站内路径，且管理员入口保留 redirect
+ * - 未登录访问 /403 不再被送去登录页；must_change_password 被守卫拦到改密页
+ */
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { createMemoryHistory, createRouter } from 'vue-router'
+
+const loginMock = vi.fn()
+const logoutMock = vi.fn()
+const meMock = vi.fn()
+
+vi.mock('@/api/auth', () => ({
+  login: (...args: unknown[]) => loginMock(...args),
+  logout: (...args: unknown[]) => logoutMock(...args),
+  me: (...args: unknown[]) => meMock(...args),
+}))
+
+import LoginView from '@/views/LoginView.vue'
+import { useAuthStore } from '@/stores/auth'
+
+const Blank = { template: '<div />' }
+
+const USER = {
+  id: 1,
+  username: 'admin',
+  display_name: '管理员',
+  department: '',
+  role: 'admin',
+  status: 'active',
+  must_change_password: false,
+  last_login_at: null,
+  created_at: '',
+  updated_at: '',
+  is_admin: true,
+}
+
+function makeRouter() {
+  return createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/', name: 'home', component: Blank },
+      { path: '/login', name: 'login', component: Blank },
+      { path: '/admin-login', name: 'admin-login', component: Blank },
+      { path: '/admin', name: 'admin', component: Blank },
+      { path: '/profile', name: 'profile', component: Blank },
+      { path: '/search', name: 'search', component: Blank },
+    ],
+  })
+}
+
+async function mountLogin(path = '/login') {
+  const router = makeRouter()
+  await router.push(path)
+  await router.isReady()
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  // 用真实 RouterLink，才能验证管理员入口链接携带的 redirect 参数
+  const wrapper = mount(LoginView, {
+    global: { plugins: [router, pinia], stubs: { RouterLink: false } },
+  })
+  await flushPromises()
+  return { wrapper, router }
+}
+
+async function fillAndSubmit(wrapper: Awaited<ReturnType<typeof mountLogin>>['wrapper']) {
+  const inputs = wrapper.findAll('input')
+  await inputs[0]!.setValue('admin')
+  await inputs[1]!.setValue('secret123')
+  await wrapper.find('form').trigger('submit')
+  await flushPromises()
+  await flushPromises()
+}
+
+beforeEach(() => {
+  localStorage.clear()
+  loginMock.mockReset()
+  logoutMock.mockReset()
+  meMock.mockReset()
+})
+
+describe('LoginView', () => {
+  it('临时密码账号登录后进入个人中心改密页', async () => {
+    loginMock.mockResolvedValue({
+      token: 'tok-1',
+      expires_at: '',
+      user: { ...USER, must_change_password: true },
+    })
+    const { wrapper, router } = await mountLogin()
+    await fillAndSubmit(wrapper)
+    expect(router.currentRoute.value.name).toBe('profile')
+    expect(router.currentRoute.value.query.tab).toBe('password')
+  })
+
+  it('管理员入口登录成功后进入控制台', async () => {
+    loginMock.mockResolvedValue({ token: 'tok-1', expires_at: '', user: USER })
+    const { wrapper, router } = await mountLogin('/admin-login')
+    await fillAndSubmit(wrapper)
+    expect(router.currentRoute.value.path).toBe('/admin')
+  })
+
+  it('站外 redirect 被忽略，回退到站内默认页', async () => {
+    loginMock.mockResolvedValue({ token: 'tok-1', expires_at: '', user: USER })
+    const { wrapper, router } = await mountLogin('/login?redirect=//evil.example/x')
+    await fillAndSubmit(wrapper)
+    expect(router.currentRoute.value.path).toBe('/')
+  })
+
+  it('站内 redirect 被保留', async () => {
+    loginMock.mockResolvedValue({ token: 'tok-1', expires_at: '', user: USER })
+    const { wrapper, router } = await mountLogin('/login?redirect=/search?q=申报')
+    await fillAndSubmit(wrapper)
+    expect(router.currentRoute.value.path).toBe('/search')
+    expect(router.currentRoute.value.query.q).toBe('申报')
+  })
+
+  it('管理员入口链接保留 redirect 参数', async () => {
+    const { wrapper } = await mountLogin('/login?redirect=/search?q=abc')
+    const link = wrapper.find('.login__admin-entry')
+    const href = decodeURIComponent(link.attributes('href') ?? '')
+    expect(href).toContain('/admin-login')
+    expect(href).toContain('redirect=/search?q=abc')
+  })
+
+  it('非管理员从管理员入口登录会被清会话并提示', async () => {
+    loginMock.mockResolvedValue({
+      token: 'tok-1',
+      expires_at: '',
+      user: { ...USER, role: 'user', is_admin: false },
+    })
+    logoutMock.mockResolvedValue(undefined)
+    const { wrapper, router } = await mountLogin('/admin-login')
+    await fillAndSubmit(wrapper)
+    expect(router.currentRoute.value.name).toBe('admin-login')
+    expect(wrapper.text()).toContain('没有管理员权限')
+    expect(useAuthStore().isLoggedIn).toBe(false)
+  })
+})

@@ -140,3 +140,104 @@ describe('auth store', () => {
     expect(auth.isLoggedIn).toBe(true)
   })
 })
+
+describe('auth store：按账号锁定与竞态防护', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+    loginMock.mockReset()
+    logoutMock.mockReset()
+    meMock.mockReset()
+  })
+
+  it('一个账号被锁不影响其他账号登录', async () => {
+    loginMock
+      .mockRejectedValueOnce(new HttpError(423, '连续 5 次密码错误，账号已锁定 15 分钟'))
+      .mockResolvedValueOnce({ token: 'tok-2', expires_at: '', user: { ...USER, username: 'bob' } })
+    const auth = useAuthStore()
+    await auth.login('alice', 'bad')
+    expect(auth.isAccountLocked('alice')).toBe(true)
+    expect(auth.isAccountLocked('bob')).toBe(false)
+
+    const result = await auth.login('bob', 'secret123')
+    expect(result.ok).toBe(true)
+    expect(auth.isLoggedIn).toBe(true)
+    // 锁定记录仍然留在 alice 名下
+    expect(auth.isAccountLocked('alice')).toBe(true)
+  })
+
+  it('423 文案带服务端解锁时刻时按该时刻锁定，不从当前时刻重锁', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-20T10:00:00Z'))
+    loginMock.mockRejectedValue(new HttpError(423, '账号已锁定，解锁时间 2026-12-20T10:03:00Z'))
+    const auth = useAuthStore()
+    const result = await auth.login('admin', 'bad')
+    expect(result.reason).toBe('locked')
+    expect(result.remainingSeconds).toBe(180)
+    expect(auth.lockRemainingFor('admin')).toBe(180)
+    vi.useRealTimers()
+  })
+
+  it('refreshProfile 迟到响应不覆盖新登录用户', async () => {
+    loginMock.mockResolvedValueOnce({ token: 'tok-old', expires_at: '', user: USER })
+    const auth = useAuthStore()
+    await auth.login('admin', 'secret123')
+
+    let resolveMe!: (value: typeof USER) => void
+    meMock.mockReturnValue(
+      new Promise((resolve) => {
+        resolveMe = resolve
+      }),
+    )
+    const pending = auth.refreshProfile()
+
+    // 在旧请求返回前切换账号
+    loginMock.mockResolvedValueOnce({
+      token: 'tok-new',
+      expires_at: '',
+      user: { ...USER, id: 2, username: 'bob', display_name: 'Bob', role: 'user', is_admin: false },
+    })
+    await auth.login('bob', 'secret123')
+
+    resolveMe({ ...USER, display_name: '迟到的管理员' })
+    expect(await pending).toBeNull()
+    expect(auth.displayName).toBe('Bob')
+    expect(auth.isAdmin).toBe(false)
+  })
+
+  it('must_change_password 暴露为 mustChangePassword', async () => {
+    loginMock.mockResolvedValue({
+      token: 'tok-3',
+      expires_at: '',
+      user: { ...USER, must_change_password: true },
+    })
+    const auth = useAuthStore()
+    expect(auth.mustChangePassword).toBe(false)
+    await auth.login('admin', 'secret123')
+    expect(auth.mustChangePassword).toBe(true)
+  })
+
+  it('只剩 token 没有 user 的残缺会话在初始化时被清掉', () => {
+    localStorage.setItem(STORAGE_KEYS.AUTH_TOKEN, 'orphan-token')
+    const auth = useAuthStore()
+    expect(auth.isLoggedIn).toBe(false)
+    expect(localStorage.getItem(STORAGE_KEYS.AUTH_TOKEN)).toBeNull()
+  })
+
+  it('AUTH_LOCK 为 JSON null 时不会初始化崩溃', () => {
+    localStorage.setItem(STORAGE_KEYS.AUTH_LOCK, 'null')
+    const auth = useAuthStore()
+    expect(auth.isLocked).toBe(false)
+  })
+
+  it('旧版单账号锁定结构被忽略，不影响新结构读写', async () => {
+    localStorage.setItem(
+      STORAGE_KEYS.AUTH_LOCK,
+      JSON.stringify({ failed: 5, lockedUntil: Date.now() + 60_000 }),
+    )
+    const auth = useAuthStore()
+    expect(auth.isLocked).toBe(false)
+    loginMock.mockResolvedValue({ token: 'tok-4', expires_at: '', user: USER })
+    await expect(auth.login('admin', 'secret123')).resolves.toMatchObject({ ok: true })
+  })
+})

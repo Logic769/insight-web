@@ -29,6 +29,8 @@ export function isYmd(value: unknown): value is string {
   const month = Number(match[2])
   const day = Number(match[3])
   if (month < 1 || month > 12 || day < 1) return false
+  // 后端 Python date.fromisoformat 只接受公元 1–9999 年；年份 0000 会在服务端 422
+  if (year < 1) return false
   const date = new Date(0)
   date.setFullYear(year, month - 1, day)
   date.setHours(0, 0, 0, 0)

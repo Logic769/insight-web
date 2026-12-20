@@ -6,7 +6,7 @@
     "module": "ESNext",
     "moduleResolution": "bundler",
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
-    "types": ["node", "vite/client"],
+    "types": ["node", "vite/client", "vitest/globals"],
 
     // ── 产物 ────────────────────────────────────────────────
     "noEmit": true,
@@ -33,6 +33,18 @@
     // ── JSX（如需）──────────────────────────────────────────
     "jsx": "preserve"
   },
-  "include": ["src/**/*.ts", "src/**/*.d.ts", "src/**/*.vue", "vite.config.ts", "env.d.ts"],
+  // 模板里自动导入的 <el-*> 组件类型来自 components.d.ts，漏掉它等于模板不做类型检查；
+  // tests 一并纳入，避免测试夹具与接口契约漂移后长期无人发现。
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.d.ts",
+    "src/**/*.vue",
+    "tests/**/*.ts",
+    "components.d.ts",
+    "auto-imports.d.ts",
+    "vite.config.ts",
+    "vitest.config.ts",
+    "env.d.ts"
+  ],
   "exclude": ["node_modules", "dist"]
 }

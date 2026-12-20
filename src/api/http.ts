@@ -39,6 +39,10 @@ export function setAuthToken(token: string): void {
   authToken = token
 }
 
+export function currentAuthToken(): string {
+  return authToken
+}
+
 /**
  * 全局 loading 计数。
  * 规范要求"接口请求 loading 自动显示"：并发的多个请求只应该让页面转一次，
@@ -115,8 +119,22 @@ function describeStatus(status: number, statusText: string, detail: string): str
   return detail ? `${detail}（${hint}）` : hint
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve()
+      return
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    function onAbort(): void {
+      clearTimeout(timer)
+      resolve()
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 function toHttpError(error: unknown, timeout: number): HttpError {
@@ -177,6 +195,8 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
   // 多花一次模型调用。读接口重试是安全的，写接口交给用户手动重试。
   const method = (rest.method ?? 'GET').toUpperCase()
   const retryBudget = method === 'GET' || method === 'HEAD' ? retries : 0
+  // 记下这次请求用的 token：迟到的 401 只能作废它自己的会话，不能踢掉之后新登录的账号
+  const requestToken = authToken
 
   if (trackLoading) {
     pendingCount += 1
@@ -210,14 +230,18 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
         const httpError = toHttpError(error, timeout)
         if (isRetryable(error) && attempt < retryBudget) {
           lastError = httpError
-          await sleep(300 * (attempt + 1))
+          // 退避期间也能被取消：否则用户点了取消还要白等 300/600ms，还会用已取消的 signal 再发一次
+          await sleep(300 * (attempt + 1), externalSignal)
+          if (externalSignal?.aborted) throw new HttpError(0, '请求已取消')
           continue
         }
         // 401 交给上层（路由守卫 / 登录页）处理跳转，这里不直接跳，
         // 否则一个后台轮询接口失败就会把用户正在看的页面踹回登录页。
         // 但要把"登录已失效"广播出去，让 App 统一清会话并回登录页。
         if (httpError.status === 401 && !path.endsWith('/auth/login')) {
-          window.dispatchEvent(new CustomEvent('insight:unauthorized'))
+          window.dispatchEvent(
+            new CustomEvent('insight:unauthorized', { detail: { token: requestToken } }),
+          )
         }
         throw httpError
       }

@@ -19,5 +19,5 @@ export const CATEGORY_ORDER = [
 ] as const
 
 export function categoryName(id: string): string {
-  return CATEGORY_NAMES[id] ?? id
+  return Object.hasOwn(CATEGORY_NAMES, id) ? CATEGORY_NAMES[id] : id
 }

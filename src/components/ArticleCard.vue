@@ -8,7 +8,7 @@ import { RouterLink } from 'vue-router'
 import { ArrowRight } from '@element-plus/icons-vue'
 import ScoreBadge from './ScoreBadge.vue'
 import SearchHighlight from './SearchHighlight.vue'
-import { formatDate, scoreLevel, scoreToPercent } from '@/utils/format'
+import { displayPublishedAt, formatDate, scoreLevel, scoreToPercent } from '@/utils/format'
 import { categoryName } from '@/constants/categories'
 import { sourceName } from '@/constants/sources'
 
@@ -18,6 +18,8 @@ const props = withDefaults(
     title: string
     source: string
     publishedAt: string | null
+    /** 绝对时刻（UTC）；publishedAt 缺失的历史行回退用它 */
+    publishedAtUtc?: string | null
     category?: string | null
     /** 受控行业 id（仅用于语义，不直接展示） */
     industry?: string | null
@@ -36,6 +38,7 @@ const props = withDefaults(
   }>(),
   {
     category: null,
+    publishedAtUtc: null,
     industry: null,
     industryName: null,
     score: null,
@@ -63,6 +66,10 @@ const showSummary = computed(
 const emit = defineEmits<{
   (e: 'click', articleId: string): void
 }>()
+
+const publishedText = computed(() =>
+  formatDate(displayPublishedAt(props.publishedAt, props.publishedAtUtc)),
+)
 </script>
 
 <template>
@@ -78,7 +85,7 @@ const emit = defineEmits<{
           {{ industryName }}
         </el-tag>
         <span class="card__source">来源：{{ sourceName(source) }}</span>
-        <span class="card__date">{{ formatDate(publishedAt) }}</span>
+        <span class="card__date">{{ publishedText }}</span>
         <ScoreBadge v-if="percent !== null" :score="score ?? null" class="card__score" />
       </div>
 

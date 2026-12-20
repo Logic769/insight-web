@@ -4,9 +4,11 @@
  */
 import { describe, expect, it } from 'vitest'
 import {
+  displayPublishedAt,
   formatDate,
   formatDateTime,
   formatDuration,
+  formatLocalDateTime,
   formatNumber,
   formatRelativeTime,
   scoreLevel,
@@ -134,5 +136,42 @@ describe('truncate', () => {
 
   it('超长时截断并补省略号', () => {
     expect(truncate('一二三四五六', 4)).toBe('一二三四…')
+  })
+})
+
+describe('formatLocalDateTime 与 displayPublishedAt', () => {
+  it('带时区后缀的绝对时刻换算成本地时间，墙钟串原样保留', () => {
+    const local = new Date('2026-11-14T06:05:00Z')
+    const pad = (n: number) => String(n).padStart(2, '0')
+    const expected = `${local.getFullYear()}-${pad(local.getMonth() + 1)}-${pad(local.getDate())} ${pad(local.getHours())}:${pad(local.getMinutes())}`
+    expect(formatLocalDateTime('2026-11-14T06:05:00Z')).toBe(expected)
+    expect(formatLocalDateTime('2026-11-14 09:30:00')).toBe('2026-11-14 09:30')
+    expect(formatLocalDateTime('   ')).toBe('暂无日期')
+  })
+
+  it('纯空白时间不再返回空白，统一为占位文案', () => {
+    expect(formatDate('   ')).toBe('暂无日期')
+    expect(formatDateTime('  ')).toBe('暂无日期')
+  })
+
+  it('displayPublishedAt 优先墙钟，缺失时回退 UTC 并换算成本地时间', () => {
+    expect(displayPublishedAt('2026-11-14 09:00:00', '2026-11-14T01:00:00Z')).toBe(
+      '2026-11-14 09:00:00',
+    )
+    const fallback = displayPublishedAt('', '2026-11-14T01:00:00Z')
+    expect(fallback).toMatch(/^2026-11-1[34] \d{2}:00$/)
+    expect(displayPublishedAt(null, null)).toBeNull()
+    expect(displayPublishedAt('  ', '  ')).toBeNull()
+  })
+})
+
+describe('formatRelativeTime 自然日口径', () => {
+  const now = new Date(2026, 10, 14, 10, 0)
+
+  it('24–48 小时前但属于同一自然日时显示小时，不标成昨天', () => {
+    // 11-12 23:00 距 11-14 10:00 为 35 小时，但自然日相差 2 天
+    expect(formatRelativeTime('2026-11-12 23:00:00', now)).toBe('2 天前')
+    // 11-13 01:00 距 11-14 10:00 为 33 小时，自然日相差 1 天 → 昨天
+    expect(formatRelativeTime('2026-11-13 01:00:00', now)).toBe('昨天')
   })
 })

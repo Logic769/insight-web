@@ -20,30 +20,32 @@ interface IndustriesResponse {
 
 let cache: IndustryStat[] | null = null
 let inflight: Promise<IndustryStat[]> | null = null
+/** 请求代次：force=true 发起的新请求推进代次，旧响应不能覆盖新缓存或清掉新请求句柄 */
+let generation = 0
 
 /** 行业列表；并发调用共用同一个在飞请求，force 用于刷新计数 */
 export async function listIndustries(force = false): Promise<IndustryStat[]> {
-  if (force) {
-    cache = null
-    inflight = null
-  }
-  if (cache) return cache
-  if (inflight) return inflight
-  inflight = http
+  if (!force && cache) return cache
+  if (!force && inflight) return inflight
+  const current = ++generation
+  if (force) cache = null
+  const pending = http
     .get<IndustriesResponse>('/v1/industries')
     .then((res) => {
       const list = res.data ?? []
-      cache = list
+      if (current === generation) cache = list
       return list
     })
     .finally(() => {
-      inflight = null
+      if (current === generation) inflight = null
     })
-  return inflight
+  inflight = pending
+  return pending
 }
 
 /** 供测试与「刷新数据」使用：清掉模块级缓存 */
 export function resetIndustryCache(): void {
+  generation += 1
   cache = null
   inflight = null
 }

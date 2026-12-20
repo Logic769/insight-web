@@ -51,6 +51,12 @@ const levelText = computed(() =>
 .score {
   display: inline-flex;
   align-items: baseline;
+}
+
+/* el-tag 会把插槽内容再包一层 .el-tag__content，gap 必须加在这一层才生效 */
+.score :deep(.el-tag__content) {
+  display: inline-flex;
+  align-items: baseline;
   gap: var(--space-1);
 }
 

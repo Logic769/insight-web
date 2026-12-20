@@ -29,7 +29,7 @@ import { categoryName } from '@/constants/categories'
 import EmptyState from '@/components/EmptyState.vue'
 import ScoreBadge from '@/components/ScoreBadge.vue'
 import SkeletonList from '@/components/SkeletonList.vue'
-import { formatRelativeTime } from '@/utils/format'
+import { displayPublishedAt, formatRelativeTime } from '@/utils/format'
 import { isYmd } from '@/utils/dateRange'
 import { isHighRelevance } from '@/utils/relevance'
 
@@ -54,12 +54,17 @@ const categoryCounts = ref<{ id: string; name: string; count: number }[]>([])
 /** 最近一次刷新时间，页面上展示，让人知道数据新不新 */
 const refreshedAt = ref('')
 
+/** 首次加载是否完成：加载中卡片显示占位而不是 0，避免把「还没加载」当成「真的是 0」 */
+const initialLoaded = ref(false)
+/** 最近一次刷新里哪些数据块失败了：卡片按块显示占位/提示，而不是显示 0 或空态 */
+const failedParts = ref<string[]>([])
+
 /** 每 5 分钟自动刷新（规范模块二（2）） */
 const REFRESH_INTERVAL_MS = 5 * 60 * 1000
 let refreshTimer: ReturnType<typeof setInterval> | null = null
 
 async function load(): Promise<void> {
-  loading.value = latest.value.length === 0
+  loading.value = !initialLoaded.value
   error.value = ''
   // 分块降级：推荐/待办单独失败时，概览卡片与另一块照常展示，不让整页空白
   const [pageResult, statsResult, categoriesResult, recResult, todoResult] =
@@ -103,12 +108,17 @@ async function load(): Promise<void> {
     } else {
       failed.push('分类分布')
     }
+    failedParts.value = failed
     if (failed.length) error.value = `部分数据加载失败：${failed.join('、')}`
-    refreshedAt.value = new Date().toLocaleTimeString('zh-CN', {
-      hour: '2-digit',
-      minute: '2-digit',
-    })
+    // 全部失败时不刷新「数据更新于」，否则页面像是刚更新过
+    if (failed.length < 5) {
+      refreshedAt.value = new Date().toLocaleTimeString('zh-CN', {
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    }
   } finally {
+    initialLoaded.value = true
     loading.value = false
   }
 }
@@ -164,6 +174,14 @@ const highRelevanceCount = computed(
 
 /** 待办申报事项：项目申报类里已提取到截止时间、且截止时间在未来的条数 */
 const pendingCount = computed(() => todoTotal.value)
+
+/** 每张卡片的数据来源是否可用：加载中显示占位，对应数据块失败时显示「—」而不是误导性的 0 */
+function cardValue(card: { key: string; value: number }): number | null {
+  if (!initialLoaded.value) return null
+  if (failedParts.value.includes('公告列表') && card.key !== 'pending') return null
+  if (failedParts.value.includes('待办') && card.key === 'pending') return null
+  return card.value
+}
 
 const cards = computed(() => [
   {
@@ -247,7 +265,12 @@ function openArticle(id: string): void {
           <el-card shadow="hover" class="cards__card">
             <span class="cards__label">{{ card.label }}</span>
             <span class="cards__value">
-              <el-statistic :value="card.value ?? 0" />
+              <template v-if="cardValue(card) === null">
+                <span class="cards__placeholder" aria-label="加载中">—</span>
+              </template>
+              <template v-else>
+                <el-statistic :value="cardValue(card) ?? 0" />
+              </template>
               <small class="cards__unit">{{ card.unit }}</small>
             </span>
             <span class="cards__hint">{{ card.hint }}</span>
@@ -308,6 +331,13 @@ function openArticle(id: string): void {
 
       <SkeletonList v-if="loading" :rows="5" />
 
+      <EmptyState
+        v-else-if="failedParts.includes('推荐')"
+        variant="error"
+        title="推荐内容加载失败"
+        description="稍后将自动重试；也可以手动刷新页面。"
+      />
+
       <ul v-else-if="recommendations.length" class="rec__list">
         <li v-for="item in recommendations" :key="item.article_id" class="rec__item">
           <el-card shadow="hover" class="rec__card">
@@ -315,7 +345,9 @@ function openArticle(id: string): void {
               <el-tag size="small" effect="light">{{ categoryName(item.category ?? '') }}</el-tag>
               <span class="rec__item-title">{{ item.title }}</span>
               <span class="rec__meta">
-                <span class="rec__time">{{ formatRelativeTime(item.published_at) }}</span>
+                <span class="rec__time">{{
+                  formatRelativeTime(displayPublishedAt(item.published_at, item.published_at_utc))
+                }}</span>
                 <ScoreBadge :score="item.relevance_score ?? null" label="相关度" />
               </span>
             </el-button>
@@ -441,6 +473,10 @@ function openArticle(id: string): void {
   color: var(--color-text-muted);
   font-size: var(--font-size-xs);
   font-weight: var(--font-weight-normal);
+}
+
+.cards__placeholder {
+  color: var(--color-text-disabled);
 }
 
 .cards__hint {

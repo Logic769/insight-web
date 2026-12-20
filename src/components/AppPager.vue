@@ -29,7 +29,11 @@ const emit = defineEmits<{
   (e: 'update:pageSize', value: number): void
 }>()
 
-const fallbackTotal = computed(() => props.total ?? props.totalPages * (props.pageSize ?? 10))
+const fallbackTotal = computed(() => {
+  if (props.total !== undefined) return props.total
+  if (props.totalPages <= 0) return 0
+  return props.totalPages * (props.pageSize ?? 10)
+})
 const layout = computed(() =>
   props.pageSize ? 'total, sizes, prev, pager, next' : 'total, prev, pager, next',
 )
@@ -40,7 +44,13 @@ function changePage(value: number): void {
 }
 
 function changeSize(value: number): void {
-  if (Number.isFinite(value) && value > 0) emit('update:pageSize', value)
+  if (!Number.isFinite(value) || value <= 0) return
+  emit('update:pageSize', value)
+  // 切换每页条数后原页码可能越界：调用方若未把 page 复位，这里补一次回第 1 页
+  if (props.page > 1 && props.total !== undefined) {
+    const nextPages = Math.max(1, Math.ceil(props.total / value))
+    if (props.page > nextPages) emit('update:page', 1)
+  }
 }
 </script>
 

@@ -9,13 +9,15 @@
  * （5）修改密码：验证原密码，新密码满足大小写+数字+特殊字符且 ≥8 位（后端 /v1/auth/password）
  */
 import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 // 显式 import 不会被 ElementPlusResolver 注入样式，必须手动引入 message 的 CSS。
 import 'element-plus/es/components/message/style/css'
 import { useAuthStore } from '@/stores/auth'
 import { useNarrowViewport } from '@/composables/useNarrowViewport'
 import { categoryName } from '@/constants/categories'
-import { formatDateTime, formatRelativeTime } from '@/utils/format'
+import { formatLocalDateTime, formatRelativeTime } from '@/utils/format'
+import AppPager from '@/components/AppPager.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import { HttpError } from '@/api/http'
 import {
@@ -30,13 +32,24 @@ import {
   type Preferences as ApiPreferences,
 } from '@/api/account'
 import { changePassword } from '@/api/auth'
+import { listIndustries, type IndustryStat } from '@/api/industries'
+import { passwordRules } from '@/utils/password'
 
 const auth = useAuthStore()
+const route = useRoute()
 const { isNarrow } = useNarrowViewport()
 
 type TabKey = 'favorites' | 'history' | 'settings' | 'password'
+const TAB_KEYS: TabKey[] = ['favorites', 'history', 'settings', 'password']
 
-const activeTab = ref<TabKey>('favorites')
+function initialTab(): TabKey {
+  const raw = route.query.tab
+  return typeof raw === 'string' && (TAB_KEYS as string[]).includes(raw)
+    ? (raw as TabKey)
+    : 'favorites'
+}
+
+const activeTab = ref<TabKey>(initialTab())
 
 const favorites = ref<FavoriteItem[]>([])
 const history = ref<HistoryItem[]>([])
@@ -45,6 +58,21 @@ const favoritesLoading = ref(false)
 const favoritesError = ref('')
 const historyLoading = ref(false)
 const historyError = ref('')
+const favoritesTotal = ref(0)
+const historyTotal = ref(0)
+const PAGE_SIZE_OPTIONS = [10, 20, 50]
+const favoritesPage = ref(1)
+const favoritesPageSize = ref(20)
+const historyPage = ref(1)
+const historyPageSize = ref(20)
+const favoritesTotalPages = computed(() =>
+  Math.max(1, Math.ceil(favoritesTotal.value / favoritesPageSize.value)),
+)
+const historyTotalPages = computed(() =>
+  Math.max(1, Math.ceil(historyTotal.value / historyPageSize.value)),
+)
+let favoritesRequestId = 0
+let historyRequestId = 0
 
 function flash(message: string): void {
   ElMessage({
@@ -64,29 +92,82 @@ function describeError(error: unknown): string {
 }
 
 async function loadFavorites(): Promise<void> {
+  const requestId = ++favoritesRequestId
   favoritesLoading.value = true
   favoritesError.value = ''
   try {
-    const result = await listFavorites()
+    const result = await listFavorites(
+      favoritesPageSize.value,
+      (favoritesPage.value - 1) * favoritesPageSize.value,
+    )
+    if (requestId !== favoritesRequestId) return
+    // 删掉当前页最后一条后页码可能越界：回到最后一页重取
+    const lastPage = Math.max(1, Math.ceil(result.total / favoritesPageSize.value))
+    if (result.items.length === 0 && result.total > 0 && favoritesPage.value > lastPage) {
+      favoritesPage.value = lastPage
+      await loadFavorites()
+      return
+    }
     favorites.value = result.items
+    favoritesTotal.value = result.total
   } catch (error) {
-    favoritesError.value = describeError(error)
+    if (requestId === favoritesRequestId) favoritesError.value = describeError(error)
   } finally {
-    favoritesLoading.value = false
+    if (requestId === favoritesRequestId) favoritesLoading.value = false
   }
 }
 
 async function loadHistory(): Promise<void> {
+  const requestId = ++historyRequestId
   historyLoading.value = true
   historyError.value = ''
   try {
-    const result = await listHistory()
+    const result = await listHistory(
+      historyPageSize.value,
+      (historyPage.value - 1) * historyPageSize.value,
+    )
+    if (requestId !== historyRequestId) return
+    const lastPage = Math.max(1, Math.ceil(result.total / historyPageSize.value))
+    if (result.items.length === 0 && result.total > 0 && historyPage.value > lastPage) {
+      historyPage.value = lastPage
+      await loadHistory()
+      return
+    }
     history.value = result.items
+    historyTotal.value = result.total
   } catch (error) {
-    historyError.value = describeError(error)
+    if (requestId === historyRequestId) historyError.value = describeError(error)
   } finally {
-    historyLoading.value = false
+    if (requestId === historyRequestId) historyLoading.value = false
   }
+}
+
+function changeFavoritesPage(page: number): void {
+  if (page < 1 || page > favoritesTotalPages.value || page === favoritesPage.value) return
+  favoritesPage.value = page
+  selectedIds.value = []
+  void loadFavorites()
+}
+
+function changeFavoritesPageSize(size: number): void {
+  if (size === favoritesPageSize.value) return
+  favoritesPageSize.value = size
+  favoritesPage.value = 1
+  selectedIds.value = []
+  void loadFavorites()
+}
+
+function changeHistoryPage(page: number): void {
+  if (page < 1 || page > historyTotalPages.value || page === historyPage.value) return
+  historyPage.value = page
+  void loadHistory()
+}
+
+function changeHistoryPageSize(size: number): void {
+  if (size === historyPageSize.value) return
+  historyPageSize.value = size
+  historyPage.value = 1
+  void loadHistory()
 }
 
 onMounted(() => {
@@ -96,7 +177,7 @@ onMounted(() => {
 
 // ── 个人信息 ───────────────────────────────────────────
 const createdAt = computed(() =>
-  auth.user?.created_at ? formatDateTime(auth.user.created_at) : '—',
+  auth.user?.created_at ? formatLocalDateTime(auth.user.created_at) : '—',
 )
 const department = computed(() => auth.user?.department || '—')
 const avatarText = computed(() =>
@@ -127,8 +208,11 @@ async function removeFavorites(ids: string[]): Promise<void> {
     return
   }
   favorites.value = favorites.value.filter((item) => !removed.has(item.article_id))
+  favoritesTotal.value = Math.max(0, favoritesTotal.value - removed.size)
   selectedIds.value = selectedIds.value.filter((id) => !removed.has(id))
   flash(`已取消收藏 ${removed.size} 条${removed.size < ids.length ? '（部分失败）' : ''}`)
+  // 本页被删空但还有其它页：重取当前页或回退到上一页，不能直接显示「还没有收藏」
+  if (favorites.value.length === 0 && favoritesTotal.value > 0) void loadFavorites()
 }
 
 function removeOne(id: string): void {
@@ -145,6 +229,8 @@ async function clearHistory(): Promise<void> {
   try {
     await clearHistoryApi()
     history.value = []
+    historyTotal.value = 0
+    historyPage.value = 1
     flash('浏览历史已清空')
   } catch (error) {
     flash(`清空失败：${describeError(error)}`)
@@ -152,15 +238,22 @@ async function clearHistory(): Promise<void> {
 }
 
 // ── 个性化设置 ─────────────────────────────────────────
-/** 关注领域候选（与 6 个大类对齐） */
-const FIELD_OPTIONS = [
-  'project_application',
-  'industry_policy',
-  'talent_application',
-  'enterprise_certification',
-  'funding_subsidy',
-  'other',
-] as const
+/**
+ * 关注领域候选来自受控行业词表（/v1/industries）。
+ * 后端 preferences.industries 进入推荐画像的 industry 维度，与文章 industry 字段比对，
+ * 必须用行业 id（next_gen_it、new_energy…），不能用一级分类 id。
+ */
+const industryOptions = ref<IndustryStat[]>([])
+const industriesError = ref('')
+
+async function loadIndustries(): Promise<void> {
+  try {
+    industryOptions.value = await listIndustries()
+    industriesError.value = ''
+  } catch (error) {
+    industriesError.value = `关注领域加载失败：${describeError(error)}`
+  }
+}
 
 interface PreferencesForm {
   fields: string[]
@@ -174,6 +267,14 @@ const preferences = ref<PreferencesForm>({
   notifyEnabled: true,
   notifyTime: '09:00',
 })
+const preferencesLoading = ref(false)
+const preferencesError = ref('')
+const preferencesSaving = ref(false)
+/** 用户是否已动过表单：已动过时后台重拉不得覆盖未保存的编辑 */
+let preferencesDirty = false
+/** 请求序号：慢 GET 在保存之后返回时不能把表单恢复成旧值 */
+let preferencesRequestId = 0
+let preferencesLoaded = false
 
 function applyPreferences(payload: ApiPreferences): void {
   preferences.value = {
@@ -184,32 +285,67 @@ function applyPreferences(payload: ApiPreferences): void {
 }
 
 async function loadPreferences(): Promise<void> {
+  // 首次加载成功前（含失败后）每次进入设置都重试；成功后同一会话不重复拉取，
+  // 免得切走再切回把用户未保存的勾选冲掉
+  if (preferencesLoaded) return
+  const requestId = ++preferencesRequestId
+  preferencesLoading.value = true
+  preferencesError.value = ''
   try {
-    applyPreferences(await getPreferences())
+    const payload = await getPreferences()
+    if (requestId !== preferencesRequestId) return
+    if (!preferencesDirty) applyPreferences(payload)
+    preferencesLoaded = true
   } catch (error) {
-    flash(`读取设置失败：${describeError(error)}`)
+    if (requestId === preferencesRequestId) {
+      preferencesError.value = `读取设置失败：${describeError(error)}`
+      flash(preferencesError.value)
+    }
+  } finally {
+    if (requestId === preferencesRequestId) preferencesLoading.value = false
   }
+}
+
+function markPreferencesDirty(): void {
+  preferencesDirty = true
 }
 
 watch(
   activeTab,
   (key) => {
-    if (key === 'settings') void loadPreferences()
+    if (key === 'settings') {
+      void loadPreferences()
+      if (!industryOptions.value.length) void loadIndustries()
+    }
   },
   { immediate: true },
 )
 
 async function savePreferences(): Promise<void> {
+  if (preferencesSaving.value) return
+  const digest = (preferences.value.notifyTime ?? '').trim()
+  if (!digest) {
+    flash('保存失败：请选择推送时间')
+    return
+  }
+  preferencesSaving.value = true
   try {
     const saved = await savePreferencesApi({
       industries: [...preferences.value.fields],
       push_enabled: preferences.value.notifyEnabled,
-      digest_time: preferences.value.notifyTime ?? '',
+      digest_time: digest,
     })
+    // 作废任何在途的 GET，避免旧响应把刚保存的表单恢复成旧值
+    preferencesRequestId += 1
+    preferencesLoading.value = false
+    preferencesDirty = false
+    preferencesLoaded = true
     applyPreferences(saved)
     flash('设置已保存，已即时生效')
   } catch (error) {
     flash(`保存失败：${describeError(error)}`)
+  } finally {
+    preferencesSaving.value = false
   }
 }
 
@@ -220,18 +356,8 @@ const confirmPassword = ref('')
 const passwordError = ref('')
 const passwordSubmitting = ref(false)
 
-/** 规范：新密码需满足 大小写 + 数字 + 特殊字符，≥8 位 */
-function passwordChecks(value: string): { label: string; ok: boolean }[] {
-  return [
-    { label: '至少 8 位', ok: value.length >= 8 },
-    { label: '包含大写字母', ok: /[A-Z]/.test(value) },
-    { label: '包含小写字母', ok: /[a-z]/.test(value) },
-    { label: '包含数字', ok: /[0-9]/.test(value) },
-    { label: '包含特殊字符', ok: /[^A-Za-z0-9]/.test(value) },
-  ]
-}
-
-const passwordCheckList = computed(() => passwordChecks(newPassword.value))
+/** 规范：新密码需满足 大小写 + 数字 + 特殊字符，≥8 位（判定口径见 utils/password） */
+const passwordCheckList = computed(() => passwordRules(newPassword.value))
 const passwordValid = computed(() => passwordCheckList.value.every((item) => item.ok))
 
 async function submitPassword(): Promise<void> {
@@ -244,6 +370,10 @@ async function submitPassword(): Promise<void> {
     passwordError.value = '新密码不符合复杂度要求'
     return
   }
+  if (newPassword.value === oldPassword.value) {
+    passwordError.value = '新密码不能与原密码相同'
+    return
+  }
   if (newPassword.value !== confirmPassword.value) {
     passwordError.value = '两次输入的新密码不一致'
     return
@@ -254,6 +384,8 @@ async function submitPassword(): Promise<void> {
     oldPassword.value = ''
     newPassword.value = ''
     confirmPassword.value = ''
+    // 后端在改密时清掉了 must_change_password，同步本地快照，路由守卫才会放行其它页面
+    if (auth.user) auth.applyUser({ ...auth.user, must_change_password: false })
     flash('密码修改成功，其他设备的登录已失效')
   } catch (error) {
     passwordError.value = describeError(error)
@@ -294,13 +426,13 @@ const TABS: { key: TabKey; label: string }[] = [
         <template #label>
           <span>{{ tab.label }}</span>
           <el-badge
-            v-if="tab.key === 'favorites' && favorites.length"
-            :value="favorites.length"
+            v-if="tab.key === 'favorites' && favoritesTotal"
+            :value="favoritesTotal"
             class="tabs__count"
           />
           <el-badge
-            v-else-if="tab.key === 'history' && history.length"
-            :value="history.length"
+            v-else-if="tab.key === 'history' && historyTotal"
+            :value="historyTotal"
             class="tabs__count"
           />
         </template>
@@ -319,7 +451,9 @@ const TABS: { key: TabKey; label: string }[] = [
       />
       <el-skeleton v-if="favoritesLoading" :rows="3" animated />
       <div v-if="favorites.length" class="panel__toolbar">
-        <el-checkbox :model-value="allSelected" @change="toggleSelectAll">全选</el-checkbox>
+        <el-checkbox :model-value="allSelected" @change="toggleSelectAll">
+          全选本页（共 {{ favoritesTotal }} 条）
+        </el-checkbox>
         <el-button type="danger" :disabled="selectedIds.length === 0" @click="removeSelected">
           批量取消收藏（{{ selectedIds.length }}）
         </el-button>
@@ -349,6 +483,17 @@ const TABS: { key: TabKey; label: string }[] = [
         title="还没有收藏任何公告"
         description="在公告详情页点「收藏」即可加入这里。"
       />
+
+      <AppPager
+        v-if="favoritesTotal > 0"
+        :page="favoritesPage"
+        :total-pages="favoritesTotalPages"
+        :page-size="favoritesPageSize"
+        :page-size-options="PAGE_SIZE_OPTIONS"
+        :total="favoritesTotal"
+        @update:page="changeFavoritesPage"
+        @update:page-size="changeFavoritesPageSize"
+      />
     </div>
 
     <!-- 浏览历史 -->
@@ -363,7 +508,7 @@ const TABS: { key: TabKey; label: string }[] = [
       />
       <el-skeleton v-if="historyLoading" :rows="3" animated />
       <div v-if="history.length" class="panel__toolbar">
-        <span class="panel__hint">最近浏览 {{ history.length }} 条（按时间倒序）</span>
+        <span class="panel__hint">最近浏览 {{ historyTotal }} 条（按时间倒序）</span>
         <el-button type="danger" plain @click="clearHistory">清空历史</el-button>
       </div>
 
@@ -385,41 +530,73 @@ const TABS: { key: TabKey; label: string }[] = [
         title="还没有浏览记录"
         description="浏览过的公告会自动记录在这里。"
       />
+
+      <AppPager
+        v-if="historyTotal > 0"
+        :page="historyPage"
+        :total-pages="historyTotalPages"
+        :page-size="historyPageSize"
+        :page-size-options="PAGE_SIZE_OPTIONS"
+        :total="historyTotal"
+        @update:page="changeHistoryPage"
+        @update:page-size="changeHistoryPageSize"
+      />
     </div>
 
     <!-- 个性化设置 -->
     <div v-else-if="activeTab === 'settings'" class="panel">
-      <el-card shadow="never" class="settings__group">
-        <template #header><span class="settings__legend">关注领域</span></template>
-        <el-checkbox-group v-model="preferences.fields" class="settings__checks">
-          <el-checkbox v-for="id in FIELD_OPTIONS" :key="id" :value="id">
-            {{ categoryName(id) }}
-          </el-checkbox>
-        </el-checkbox-group>
-      </el-card>
+      <el-alert
+        v-if="preferencesError"
+        :title="preferencesError"
+        type="error"
+        show-icon
+        :closable="false"
+        class="profile__notify"
+      />
+      <el-skeleton v-if="preferencesLoading" :rows="3" animated />
+      <template v-else>
+        <el-card shadow="never" class="settings__group">
+          <template #header><span class="settings__legend">关注领域</span></template>
+          <el-checkbox-group
+            v-model="preferences.fields"
+            class="settings__checks"
+            @change="markPreferencesDirty"
+          >
+            <el-checkbox v-for="item in industryOptions" :key="item.id" :value="item.id">
+              {{ item.name }}
+            </el-checkbox>
+          </el-checkbox-group>
+          <p v-if="industriesError" class="settings__hint" role="alert">{{ industriesError }}</p>
+          <p v-else-if="!industryOptions.length" class="settings__hint">暂无可选行业</p>
+        </el-card>
 
-      <el-card shadow="never" class="settings__group">
-        <template #header><span class="settings__legend">消息推送</span></template>
-        <el-form label-width="120px">
-          <el-form-item label="消息推送">
-            <el-switch
-              v-model="preferences.notifyEnabled"
-              active-text="已开启"
-              inactive-text="已关闭"
-            />
-          </el-form-item>
-          <el-form-item label="推送时间偏好">
-            <el-time-picker
-              v-model="preferences.notifyTime"
-              format="HH:mm"
-              value-format="HH:mm"
-              placeholder="选择时间"
-            />
-          </el-form-item>
-        </el-form>
-      </el-card>
+        <el-card shadow="never" class="settings__group">
+          <template #header><span class="settings__legend">消息推送</span></template>
+          <el-form label-width="120px">
+            <el-form-item label="消息推送">
+              <el-switch
+                v-model="preferences.notifyEnabled"
+                active-text="已开启"
+                inactive-text="已关闭"
+                @change="markPreferencesDirty"
+              />
+            </el-form-item>
+            <el-form-item label="推送时间偏好">
+              <el-time-picker
+                v-model="preferences.notifyTime"
+                format="HH:mm"
+                value-format="HH:mm"
+                placeholder="选择时间"
+                @change="markPreferencesDirty"
+              />
+            </el-form-item>
+          </el-form>
+        </el-card>
 
-      <el-button type="primary" @click="savePreferences">保存设置</el-button>
+        <el-button type="primary" :loading="preferencesSaving" @click="savePreferences">
+          {{ preferencesSaving ? '保存中…' : '保存设置' }}
+        </el-button>
+      </template>
     </div>
 
     <!-- 修改密码 -->
@@ -761,6 +938,12 @@ const TABS: { key: TabKey; label: string }[] = [
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-3);
+}
+
+.settings__hint {
+  margin: var(--space-2) 0 0;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
 }
 
 .settings__row {

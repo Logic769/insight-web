@@ -47,9 +47,19 @@ function stopTimer(): void {
 
 const lockRemaining = computed(() => {
   void now.value
-  return auth.isLocked ? auth.lockRemainingSeconds : 0
+  // 锁定按账号隔离：输入框里填的账号被锁时才显示倒计时与禁用按钮
+  const name = form.username.trim()
+  return name && auth.isAccountLocked(name) ? auth.lockRemainingFor(name) : 0
 })
 const lockMinutes = computed(() => Math.ceil(lockRemaining.value / 60))
+
+/** 只接受站内路径作为登录后的回跳目标，避免 //evil.com 之类的站外地址 */
+function safeRedirect(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') return fallback
+  if (!value.startsWith('/') || value.startsWith('//') || value.startsWith('/\\')) return fallback
+  if (value === '/login' || value.startsWith('/login?') || value === '/admin-login') return fallback
+  return value
+}
 
 const rules: FormRules = {
   username: [{ required: true, message: '请输入用户名', trigger: 'blur' }],
@@ -61,32 +71,45 @@ const rules: FormRules = {
 
 async function handleSubmit(): Promise<void> {
   formError.value = ''
-  if (auth.isLocked) {
+  if (lockRemaining.value > 0) {
     formError.value = `账号已临时锁定，请 ${lockMinutes.value} 分钟后再试`
     return
   }
   const valid = await formRef.value?.validate().catch(() => false)
   if (!valid) return
 
+  // 提交前记下入口与回跳目标：请求期间用户点了「管理员登录/返回普通登录」时，
+  // 响应回来仍应按发起时的入口判断，不能误判角色或跳错页面
+  const adminEntry = isAdminEntry.value
+  const redirectQuery = route.query.redirect
+
   submitting.value = true
   try {
     const result = await auth.login(form.username, form.password)
     if (!result.ok) {
-      formError.value = result.message
+      // 锁定提示由上方 warning 倒计时条展示；写进 formError 会在解锁后残留成红色错误
+      if (result.reason !== 'locked') formError.value = result.message
       if (result.reason === 'locked') startTimer()
       return
     }
 
     // 管理员入口：非管理员账号登录成功后立即清会话，不放进后台
-    if (isAdminEntry.value && !auth.isAdmin) {
+    if (adminEntry && !auth.isAdmin) {
       await auth.logout()
       formError.value = '该账号没有管理员权限，请使用管理员账号登录'
       return
     }
 
-    const fallback = isAdminEntry.value ? '/admin' : '/'
-    const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : fallback
-    router.replace(redirect)
+    // 临时密码账号：后端只放行 /v1/auth/me、/v1/auth/password、/v1/auth/logout，
+    // 必须先到个人中心改密，否则进入任何业务页都会被 403 拦住
+    if (auth.mustChangePassword) {
+      await router.replace({ name: 'profile', query: { tab: 'password' } })
+      return
+    }
+
+    const fallback = adminEntry ? '/admin' : '/'
+    const redirect = safeRedirect(redirectQuery, fallback)
+    await router.replace(redirect)
   } catch (error) {
     formError.value =
       error instanceof Error ? `网络异常：${error.message}` : '网络异常，请检查网络后重试'
@@ -100,12 +123,15 @@ watch(isAdminEntry, () => {
   formError.value = ''
 })
 
-// 锁定期间启动倒计时，解锁后自动停掉
+// 锁定期间启动倒计时，解锁后自动停掉；解锁后清掉可能残留的锁定类错误提示
 watch(
   lockRemaining,
   (value) => {
     if (value > 0) startTimer()
-    else stopTimer()
+    else {
+      stopTimer()
+      if (formError.value.includes('锁定')) formError.value = ''
+    }
   },
   { immediate: true },
 )
@@ -194,10 +220,24 @@ onBeforeUnmount(stopTimer)
 
       <!-- 右上角小入口：管理员账号登录 -->
       <div class="login__foot">
-        <RouterLink v-if="!isAdminEntry" class="login__admin-entry" :to="{ name: 'admin-login' }">
+        <RouterLink
+          v-if="!isAdminEntry"
+          class="login__admin-entry"
+          :to="{
+            name: 'admin-login',
+            query: route.query.redirect ? { redirect: route.query.redirect } : undefined,
+          }"
+        >
           管理员登录
         </RouterLink>
-        <RouterLink v-else class="login__admin-entry" :to="{ name: 'login' }">
+        <RouterLink
+          v-else
+          class="login__admin-entry"
+          :to="{
+            name: 'login',
+            query: route.query.redirect ? { redirect: route.query.redirect } : undefined,
+          }"
+        >
           ← 返回普通登录
         </RouterLink>
       </div>

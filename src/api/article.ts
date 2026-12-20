@@ -90,6 +90,7 @@ export async function getChecklist(articleId: string): Promise<ArticleChecklist 
 /**
  * POST /v1/articles/{article_id}/checklist —— 按需生成申报准备清单
  * force=false 时后端复用已有清单（幂等）；force=true 才重新生成。
+ * 生成要调用 LLM（后端默认超时 60 秒），不能用默认的 10 秒请求超时，否则前端先中断。
  */
 export async function generateChecklist(
   articleId: string,
@@ -98,6 +99,7 @@ export async function generateChecklist(
   const res = await http.post<ApiEnvelope<ArticleChecklist>>(
     `/v1/articles/${encodeURIComponent(articleId)}/checklist`,
     { force },
+    { timeout: 90_000 },
   )
   return res.data
 }

@@ -27,7 +27,7 @@ import EmptyState from '@/components/EmptyState.vue'
 import SkeletonList from '@/components/SkeletonList.vue'
 import { listArticles, type ArticleListItem, type ArticleSort } from '@/api/articles'
 import { listIndustries, type IndustryStat } from '@/api/industries'
-import { listSources, type SourceStat } from '@/api/sources'
+import { listSources, sourceFilterOf, type SourceStat } from '@/api/sources'
 import { useLatestRequest } from '@/composables/useLatestRequest'
 import { CATEGORY_ORDER, categoryName } from '@/constants/categories'
 import { sourceName } from '@/constants/sources'
@@ -342,14 +342,15 @@ function queryKey(query: Record<string, unknown>): string {
   return JSON.stringify(entries)
 }
 
-function syncUrl(): void {
+function syncUrl(mode: 'push' | 'replace' = 'push'): void {
   const state = currentState()
   // 先记签名：下面 router.push 会触发 watch -> applyFromRoute，
   // 签名相同即视为「已知状态」，不会再多发一次请求。
   appliedSignature = signatureOf(state)
   const nextQuery = queryOf(state)
   if (queryKey(route.query) !== queryKey(nextQuery)) {
-    void router.push({ query: nextQuery })
+    if (mode === 'replace') void router.replace({ query: nextQuery })
+    else void router.push({ query: nextQuery })
   }
 }
 
@@ -390,7 +391,9 @@ async function run(): Promise<void> {
     const lastPage = Math.max(1, Math.ceil(result.total / pageSize.value))
     if (page.value > lastPage) {
       page.value = lastPage
-      syncUrl()
+      // 用 replace 而不是 push：这是自动纠正，不该在浏览器历史里多压一条，
+      // 否则用户点后退会回到越界页再被纠正，陷入「后退—前进」循环
+      syncUrl('replace')
       void run()
     }
   } catch (err) {
@@ -464,6 +467,11 @@ function setCategory(id: string): void {
 function setTimeRange(value: TimeRange): void {
   timeRange.value = value
   page.value = 1
+  // 切到快捷项/全部时间时清掉旧的自定义日期，免得再点「自定义」时复用旧区间
+  if (value !== 'custom') {
+    customFrom.value = ''
+    customTo.value = ''
+  }
   // 切到「自定义」而两个日期都空时，请求参数与「全部时间」完全相同，
   // apply() 里的请求签名会把这次重复请求挡掉。
   apply()
@@ -643,15 +651,15 @@ onMounted(() => {
           <div class="chip-row">
             <el-button
               v-for="item in sources"
-              :key="item.source"
+              :key="sourceFilterOf(item)"
               class="chip"
-              :class="{ 'chip--active': selectedSources.includes(item.source) }"
+              :class="{ 'chip--active': selectedSources.includes(sourceFilterOf(item)) }"
               round
               size="small"
-              :type="selectedSources.includes(item.source) ? 'primary' : 'default'"
-              @click="toggleSource(item.source)"
+              :type="selectedSources.includes(sourceFilterOf(item)) ? 'primary' : 'default'"
+              @click="toggleSource(sourceFilterOf(item))"
             >
-              {{ sourceName(item.source) }}
+              {{ sourceName(sourceFilterOf(item)) }}
               <span class="chip__count num">{{ item.count }}</span>
             </el-button>
           </div>
@@ -757,6 +765,7 @@ onMounted(() => {
             :title="item.title"
             :source="item.source"
             :published-at="item.published_at"
+            :published-at-utc="item.published_at_utc"
             :category="item.category"
             :industry="item.industry"
             :industry-name="item.industry ? industryName(item.industry) : ''"

@@ -5,7 +5,16 @@ import vueParser from 'vue-eslint-parser'
 
 export default tseslint.config(
   // 忽略构建产物
-  { ignores: ['dist/**', 'node_modules/**', '*.config.js'] },
+  {
+    ignores: [
+      'dist/**',
+      'node_modules/**',
+      '*.config.js',
+      'backups/**',
+      'coverage/**',
+      '.local/**',
+    ],
+  },
 
   // JS 基础规则
   js.configs.recommended,
@@ -51,6 +60,7 @@ export default tseslint.config(
         Event: 'readonly',
         MouseEvent: 'readonly',
         KeyboardEvent: 'readonly',
+        CustomEvent: 'readonly',
         FocusEvent: 'readonly',
         HTMLElement: 'readonly',
         HTMLSelectElement: 'readonly',

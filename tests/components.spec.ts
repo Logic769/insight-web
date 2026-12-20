@@ -50,7 +50,7 @@ async function mountWithRouter(component: unknown, props: Record<string, unknown
   const pinia = createPinia()
   setActivePinia(pinia)
   const wrapper = mount(component as never, {
-    props,
+    props: props as never,
     global: { plugins: [router, pinia] },
   })
   return { wrapper, router }
@@ -413,7 +413,7 @@ describe('AppNav', () => {
       category: null,
       published_at: null,
     }
-    let resolvePoll!: (value: unknown) => void
+    let resolvePoll!: (value: { items: NotificationItem[]; total: number; unread: number }) => void
     notificationsApi.listNotifications
       .mockResolvedValueOnce({
         items: [base, { ...base, id: 2, article_id: 'a2' }],
@@ -444,6 +444,65 @@ describe('AppNav', () => {
     expect(wrapper.text()).not.toContain('加载中…')
   })
 
+  it('通知面板支持 Esc 与点击外部关闭，按钮带 aria-expanded', async () => {
+    const { wrapper } = await mountWithRouter(AppNav)
+    await flushPromises()
+    const button = wrapper.find('.nav__bell-btn')
+    expect(button.attributes('aria-haspopup')).toBe('dialog')
+    expect(button.attributes('aria-expanded')).toBe('false')
+
+    await button.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.nav__bell-panel').exists()).toBe(true)
+    expect(button.attributes('aria-expanded')).toBe('true')
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await flushPromises()
+    expect(wrapper.find('.nav__bell-panel').exists()).toBe(false)
+
+    await button.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.nav__bell-panel').exists()).toBe(true)
+    document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+    await flushPromises()
+    expect(wrapper.find('.nav__bell-panel').exists()).toBe(false)
+  })
+
+  it('点击未读通知立即跳转，不等待标记已读接口返回', async () => {
+    const item: NotificationItem = {
+      id: 9,
+      article_id: 'art-9',
+      kind: 'project_application',
+      title: '新增项目申报公告',
+      message: '关于组织申报的通知',
+      created_at: '2026-11-14T03:00:00Z',
+      read_at: null,
+      read: false,
+      url: null,
+      source: null,
+      category: null,
+      published_at: null,
+    }
+    notificationsApi.listNotifications.mockResolvedValue({ items: [item], total: 1, unread: 1 })
+    let resolveRead!: (value: NotificationItem) => void
+    notificationsApi.markNotificationRead.mockReturnValue(
+      new Promise((resolve) => {
+        resolveRead = resolve
+      }),
+    )
+
+    const { wrapper, router } = await mountWithRouter(AppNav)
+    await flushPromises()
+    await wrapper.find('.nav__bell-btn').trigger('click')
+    await flushPromises()
+    await wrapper.find('.nav__bell-item').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.name).toBe('article')
+    expect(notificationsApi.markNotificationRead).toHaveBeenCalledWith(9)
+    resolveRead({ ...item, read: true })
+    await flushPromises()
+  })
+
   it('登出或切换账号后清空上一位用户的未读角标', async () => {
     const base: NotificationItem = {
       id: 1,
@@ -452,7 +511,11 @@ describe('AppNav', () => {
       title: '新增项目申报公告',
       message: '通知一',
       created_at: '2026-11-14T10:00:00Z',
+      read_at: null,
       read: false,
+      url: null,
+      source: null,
+      category: null,
       published_at: '2026-11-14 09:00:00',
     }
     notificationsApi.listNotifications.mockResolvedValue({ items: [base], total: 1, unread: 1 })

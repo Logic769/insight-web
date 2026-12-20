@@ -5,15 +5,35 @@
  * 一旦用 toISOString() 生成日期，东八区凌晨的公告就会从「近 7 天」里消失，
  * 而这类 bug 在本地白天测不出来。
  */
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import { isRangeInverted, isYmd, localDayString, resolveRange } from '@/utils/dateRange'
+
+// 这台机器在 UTC 时区时，00:30 本地时间与 UTC 是同一天，退回 toISOString 也测不出来；
+// 下面显式切到东八区再构造 Date，让回归用例在任何宿主机时区下都能抓到 UTC 偏移 bug。
+const HOST_TZ = process.env.TZ
+function withTimezone(tz: string, fn: () => void): void {
+  const previous = process.env.TZ
+  process.env.TZ = tz
+  try {
+    fn()
+  } finally {
+    process.env.TZ = previous
+  }
+}
+afterEach(() => {
+  if (HOST_TZ === undefined) delete process.env.TZ
+  else process.env.TZ = HOST_TZ
+})
 
 describe('localDayString', () => {
   it('取本地年月日而不是 UTC 日期', () => {
     // 本地时间 2026-11-14 00:30（东八区）= UTC 2026-11-13 16:30。
     // toISOString().slice(0,10) 会给出 11-13，那是错的。
-    const local = new Date(2026, 10, 14, 0, 30)
-    expect(localDayString(local)).toBe('2026-11-14')
+    withTimezone('Asia/Shanghai', () => {
+      const local = new Date(2026, 10, 14, 0, 30)
+      expect(local.toISOString().slice(0, 10)).toBe('2026-11-13')
+      expect(localDayString(local)).toBe('2026-11-14')
+    })
   })
 
   it('月和日补零到两位', () => {
@@ -80,6 +100,11 @@ describe('isYmd', () => {
   it('接受闰年 2 月 29 日', () => {
     expect(isYmd('2028-02-29')).toBe(true)
     expect(isYmd('2026-02-29')).toBe(false)
+  })
+
+  it('拒绝公元 0 年（后端 date.fromisoformat 只接受 1–9999 年）', () => {
+    expect(isYmd('0000-01-01')).toBe(false)
+    expect(isYmd('0000-02-29')).toBe(false)
   })
 })
 

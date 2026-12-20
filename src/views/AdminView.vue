@@ -14,6 +14,8 @@ import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/compon
 import { CanvasRenderer } from 'echarts/renderers'
 import { categoryName } from '@/constants/categories'
 import { HttpError } from '@/api/http'
+import { passwordPolicyError } from '@/utils/password'
+import { formatLocalDateTime } from '@/utils/format'
 import {
   createAdminSite,
   createAdminUser,
@@ -202,6 +204,9 @@ watch(statsDays, () => void loadStats())
 // ── 站点管理 ───────────────────────────────────────────
 const sites = ref<AdminSite[]>([])
 const siteModalOpen = ref(false)
+/** 弹窗内的校验/保存错误：el-dialog 被 teleport 到 body，页面顶部的 errorByTab 会被遮罩挡住 */
+const siteModalError = ref('')
+const siteSaving = ref(false)
 /** 站点以 name 为主键（由 news-crawler 的 sources.local.json 管理） */
 const editingSiteName = ref<string | null>(null)
 /** 当前编辑的是接口型源：list_url/XPath 由 api 配置决定，表单不可改也不参与提交 */
@@ -240,6 +245,7 @@ async function loadSites(): Promise<void> {
 function openSiteCreate(): void {
   editingSiteName.value = null
   editingSiteHasApi.value = false
+  siteModalError.value = ''
   siteForm.value = emptySiteForm()
   siteModalOpen.value = true
 }
@@ -247,6 +253,7 @@ function openSiteCreate(): void {
 function openSiteEdit(site: AdminSite): void {
   editingSiteName.value = site.name
   editingSiteHasApi.value = site.has_api
+  siteModalError.value = ''
   siteForm.value = {
     name: site.name,
     list_url: site.list_url,
@@ -264,12 +271,15 @@ function openSiteEdit(site: AdminSite): void {
 }
 
 async function submitSite(): Promise<void> {
+  if (siteSaving.value) return
   const isApiSite = editingSiteName.value !== null && editingSiteHasApi.value
   if (!siteForm.value.name.trim() || (!isApiSite && !siteForm.value.list_url.trim())) {
-    errorByTab.sites = isApiSite ? '站点名称不能为空' : '站点名称与列表地址不能为空'
+    siteModalError.value = isApiSite ? '站点名称不能为空' : '站点名称与列表地址不能为空'
     return
   }
+  siteModalError.value = ''
   errorByTab.sites = ''
+  siteSaving.value = true
   try {
     if (editingSiteName.value === null) {
       await createAdminSite(siteForm.value)
@@ -291,7 +301,15 @@ async function submitSite(): Promise<void> {
     siteModalOpen.value = false
     await loadSites()
   } catch (err) {
-    errorByTab.sites = describeError(err)
+    // 弹窗还开着且用户仍在站点 Tab：显示在弹窗里（页面顶部提示会被遮罩挡住）；
+    // 用户已切走则落回站点 Tab 的页面级错误，不污染其它 Tab
+    if (siteModalOpen.value && activeTab.value === 'sites') {
+      siteModalError.value = describeError(err)
+    } else {
+      errorByTab.sites = describeError(err)
+    }
+  } finally {
+    siteSaving.value = false
   }
 }
 
@@ -323,10 +341,16 @@ const userTotal = ref(0)
 const userPage = ref(1)
 const USER_PAGE_SIZE = 10
 const userPages = computed(() => Math.max(1, Math.ceil(userTotal.value / USER_PAGE_SIZE)))
+/** 输入框里的草稿筛选值；只有点「查询」才写进 applied* 并参与请求 */
 const userQuery = ref('')
 const userRole = ref('')
 const userStatus = ref('')
+const appliedUserQuery = ref('')
+const appliedUserRole = ref('')
+const appliedUserStatus = ref('')
 const userModalOpen = ref(false)
+const userModalError = ref('')
+const userSaving = ref(false)
 const userForm = ref({
   username: '',
   display_name: '',
@@ -344,9 +368,9 @@ async function loadUsers(): Promise<void> {
   errorByTab.users = ''
   try {
     const result = await listAdminUsers({
-      q: userQuery.value,
-      role: userRole.value,
-      status: userStatus.value,
+      q: appliedUserQuery.value,
+      role: appliedUserRole.value,
+      status: appliedUserStatus.value,
       limit: USER_PAGE_SIZE,
       offset: (userPage.value - 1) * USER_PAGE_SIZE,
     })
@@ -365,6 +389,9 @@ async function loadUsers(): Promise<void> {
 }
 
 function searchUsers(): void {
+  appliedUserQuery.value = userQuery.value.trim()
+  appliedUserRole.value = userRole.value
+  appliedUserStatus.value = userStatus.value
   userPage.value = 1
   void loadUsers()
 }
@@ -377,16 +404,27 @@ function goUserPage(page: number): void {
 
 function openUserCreate(): void {
   userForm.value = { username: '', display_name: '', department: '', role: 'user', password: '' }
-  tempPassword.value = ''
+  userModalError.value = ''
+  // 不清空 tempPassword：刚重置的临时密码只显示一次，打开又关掉弹窗不能把它弄丢
   userModalOpen.value = true
 }
 
 async function submitUser(): Promise<void> {
+  if (userSaving.value) return
   if (!userForm.value.username.trim()) {
-    errorByTab.users = '用户名不能为空'
+    userModalError.value = '用户名不能为空'
     return
   }
+  if (userForm.value.password) {
+    const policyError = passwordPolicyError(userForm.value.password)
+    if (policyError) {
+      userModalError.value = policyError
+      return
+    }
+  }
+  userModalError.value = ''
   errorByTab.users = ''
+  userSaving.value = true
   try {
     const created = await createAdminUser({
       username: userForm.value.username.trim(),
@@ -400,7 +438,13 @@ async function submitUser(): Promise<void> {
     flash(tempPassword.value ? '账号已创建，请把临时密码交给用户' : '账号已创建')
     await loadUsers()
   } catch (err) {
-    errorByTab.users = describeError(err)
+    if (userModalOpen.value && activeTab.value === 'users') {
+      userModalError.value = describeError(err)
+    } else {
+      errorByTab.users = describeError(err)
+    }
+  } finally {
+    userSaving.value = false
   }
 }
 
@@ -419,25 +463,31 @@ async function patchUser(
 }
 
 async function resetPassword(user: AdminUser): Promise<void> {
-  if (!window.confirm(`确定重置「${user.username}」的密码吗？`)) return
-  errorByTab.users = ''
-  try {
-    const temporary = await resetAdminPassword(user.id)
-    tempPassword.value = temporary
-    flash(`已重置「${user.username}」的密码`)
-    await loadUsers()
-  } catch (err) {
-    errorByTab.users = describeError(err)
+  if (window.confirm(`确定重置「${user.username}」的密码吗？`)) {
+    errorByTab.users = ''
+    try {
+      const temporary = await resetAdminPassword(user.id)
+      tempPassword.value = temporary
+      flash(`已重置「${user.username}」的密码`)
+      await loadUsers()
+    } catch (err) {
+      errorByTab.users = describeError(err)
+    }
   }
 }
 
 // ── 操作日志 ───────────────────────────────────────────
 const logs = ref<OperationLog[]>([])
 const logTotal = ref(0)
+/** 草稿筛选值；只有点「查询」才写进 appliedLog* 并参与请求 */
 const logAction = ref('')
 const logUsername = ref('')
 const logDateFrom = ref('')
 const logDateTo = ref('')
+const appliedLogAction = ref('')
+const appliedLogUsername = ref('')
+const appliedLogDateFrom = ref('')
+const appliedLogDateTo = ref('')
 const logPage = ref(1)
 const LOG_PAGE_SIZE = 20
 const logPages = computed(() => Math.max(1, Math.ceil(logTotal.value / LOG_PAGE_SIZE)))
@@ -450,10 +500,10 @@ async function loadLogs(): Promise<void> {
   errorByTab.logs = ''
   try {
     const result = await listOperationLogs({
-      action: logAction.value,
-      username: logUsername.value,
-      date_from: logDateFrom.value,
-      date_to: logDateTo.value,
+      action: appliedLogAction.value,
+      username: appliedLogUsername.value.trim(),
+      date_from: appliedLogDateFrom.value,
+      date_to: appliedLogDateTo.value,
       limit: LOG_PAGE_SIZE,
       offset: (logPage.value - 1) * LOG_PAGE_SIZE,
     })
@@ -468,6 +518,14 @@ async function loadLogs(): Promise<void> {
 }
 
 function searchLogs(): void {
+  if (logDateFrom.value && logDateTo.value && logDateFrom.value > logDateTo.value) {
+    errorByTab.logs = '开始日期不能晚于结束日期'
+    return
+  }
+  appliedLogAction.value = logAction.value
+  appliedLogUsername.value = logUsername.value
+  appliedLogDateFrom.value = logDateFrom.value
+  appliedLogDateTo.value = logDateTo.value
   logPage.value = 1
   void loadLogs()
 }
@@ -477,6 +535,11 @@ function resetLogFilters(): void {
   logUsername.value = ''
   logDateFrom.value = ''
   logDateTo.value = ''
+  appliedLogAction.value = ''
+  appliedLogUsername.value = ''
+  appliedLogDateFrom.value = ''
+  appliedLogDateTo.value = ''
+  errorByTab.logs = ''
   logPage.value = 1
   void loadLogs()
 }
@@ -488,12 +551,14 @@ function goLogPage(page: number): void {
 
 const ACTION_LABELS: Record<string, string> = {
   'auth.login': '登录',
+  'auth.login_failed': '登录失败',
   'auth.logout': '退出',
   'auth.password_change': '修改密码',
   'favorite.add': '收藏',
   'favorite.remove': '取消收藏',
   'history.clear': '清空历史',
   'preferences.update': '保存偏好',
+  'profile.update': '更新资料',
   'admin.user_create': '新增账号',
   'admin.user_update': '更新账号',
   'admin.user_reset_password': '重置密码',
@@ -633,11 +698,11 @@ onMounted(() => {
         </el-table-column>
         <el-table-column label="操作" width="190" fixed="right">
           <template #default="{ row }">
-            <el-button link type="primary" @click="openSiteEdit(row)">编辑</el-button>
-            <el-button link type="primary" @click="toggleSite(row)">
+            <el-button link type="primary" @click="openSiteEdit(row as AdminSite)">编辑</el-button>
+            <el-button link type="primary" @click="toggleSite(row as AdminSite)">
               {{ row.enabled ? '停用' : '启用' }}
             </el-button>
-            <el-button link type="danger" @click="removeSite(row)">删除</el-button>
+            <el-button link type="danger" @click="removeSite(row as AdminSite)">删除</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -685,7 +750,7 @@ onMounted(() => {
               :model-value="row.role"
               size="small"
               :aria-label="`修改 ${row.username} 的角色`"
-              @change="(value: 'admin' | 'user') => patchUser(row, { role: value })"
+              @change="(value: 'admin' | 'user') => patchUser(row as AdminUser, { role: value })"
             >
               <el-option value="user" label="普通用户" />
               <el-option value="admin" label="管理员" />
@@ -699,17 +764,25 @@ onMounted(() => {
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="last_login_at" label="最近登录" min-width="160" />
+        <el-table-column label="最近登录" min-width="160">
+          <template #default="{ row }">{{ formatLocalDateTime(row.last_login_at) }}</template>
+        </el-table-column>
         <el-table-column label="操作" width="170" fixed="right">
           <template #default="{ row }">
             <el-button
               link
               type="primary"
-              @click="patchUser(row, { status: row.status === 'active' ? 'disabled' : 'active' })"
+              @click="
+                patchUser(row as AdminUser, {
+                  status: row.status === 'active' ? 'disabled' : 'active',
+                })
+              "
             >
               {{ row.status === 'active' ? '禁用' : '启用' }}
             </el-button>
-            <el-button link type="primary" @click="resetPassword(row)">重置密码</el-button>
+            <el-button link type="primary" @click="resetPassword(row as AdminUser)">
+              重置密码
+            </el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -766,7 +839,9 @@ onMounted(() => {
       </div>
 
       <el-table :data="logs" stripe class="table" empty-text="暂无日志">
-        <el-table-column prop="created_at" label="时间" min-width="170" />
+        <el-table-column label="时间" min-width="170">
+          <template #default="{ row }">{{ formatLocalDateTime(row.created_at) }}</template>
+        </el-table-column>
         <el-table-column prop="username" label="用户" width="120" />
         <el-table-column label="动作" min-width="120">
           <template #default="{ row }">{{ actionLabel(row.action) }}</template>
@@ -840,9 +915,17 @@ onMounted(() => {
           <el-checkbox v-model="siteForm.enabled">启用</el-checkbox>
         </el-form-item>
       </el-form>
+      <el-alert
+        v-if="siteModalError"
+        :title="siteModalError"
+        type="error"
+        show-icon
+        :closable="false"
+        class="notice notice--error modal__error"
+      />
       <template #footer>
         <el-button @click="siteModalOpen = false">取消</el-button>
-        <el-button type="primary" @click="submitSite">保存</el-button>
+        <el-button type="primary" :loading="siteSaving" @click="submitSite">保存</el-button>
       </template>
     </el-dialog>
 
@@ -873,9 +956,17 @@ onMounted(() => {
           />
         </el-form-item>
       </el-form>
+      <el-alert
+        v-if="userModalError"
+        :title="userModalError"
+        type="error"
+        show-icon
+        :closable="false"
+        class="notice notice--error modal__error"
+      />
       <template #footer>
         <el-button @click="userModalOpen = false">关闭</el-button>
-        <el-button type="primary" @click="submitUser">创建</el-button>
+        <el-button type="primary" :loading="userSaving" @click="submitUser">创建</el-button>
       </template>
     </el-dialog>
   </section>
@@ -979,6 +1070,10 @@ onMounted(() => {
 .notice--error {
   background: var(--color-error-bg);
   color: var(--color-error);
+}
+
+.modal__error {
+  margin: var(--space-3) 0 0;
 }
 
 .stats {

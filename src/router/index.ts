@@ -66,7 +66,8 @@ const routes: RouteRecordRaw[] = [
     path: '/403',
     name: 'forbidden',
     component: () => import('@/views/ForbiddenView.vue'),
-    meta: { title: '无访问权限' },
+    // 403 是「已登录但无权限」的落地页：未登录访问它不该再被送去登录页
+    meta: { title: '无访问权限', public: true },
   },
   {
     // 404 兜底，必须放最后
@@ -110,6 +111,12 @@ router.beforeEach((to) => {
     if (!role || !required.includes(role)) {
       return { name: 'forbidden', query: { from: to.fullPath } }
     }
+  }
+
+  // 临时密码账号：后端只放行 /v1/auth/me、/v1/auth/password、/v1/auth/logout，
+  // 先去个人中心改密，避免进入业务页后被一串 403 拦住
+  if (auth.isLoggedIn && auth.mustChangePassword && to.name !== 'profile') {
+    return { name: 'profile', query: { tab: 'password' } }
   }
 
   return true

@@ -7,10 +7,12 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter, type Router } from 'vue-router'
 import type { ArticleDetail } from '@/api/article'
 import type { ArticleListItem } from '@/api/articles'
 import ArticleCard from '@/components/ArticleCard.vue'
+import { useAuthStore } from '@/stores/auth'
 
 const getArticle = vi.fn()
 const getChecklist = vi.fn()
@@ -91,6 +93,9 @@ function listItem(id: string): ArticleListItem {
     category: 'project_application',
     category_confidence: 0.9,
     category_engine: 'llm',
+    industry: 'next_gen_it',
+    industry_confidence: 0.9,
+    industry_engine: 'llm',
     tag_engine: 'llm',
     extract_engine: 'llm',
     analyzed_at: '2026-11-05T10:00:00+00:00',
@@ -105,9 +110,25 @@ async function mountViewWithRouter(path = '/article/a1') {
   const router = makeRouter()
   await router.push(path)
   await router.isReady()
-  const wrapper = mount(ArticleView, { global: { plugins: [router] } })
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const auth = useAuthStore()
+  auth.applyUser({
+    id: 1,
+    username: 'admin',
+    display_name: '管理员',
+    department: '',
+    role: 'admin',
+    status: 'active',
+    must_change_password: false,
+    last_login_at: null,
+    created_at: '',
+    updated_at: '',
+    is_admin: true,
+  })
+  const wrapper = mount(ArticleView, { global: { plugins: [router, pinia] } })
   await flushPromises()
-  return { wrapper, router }
+  return { wrapper, router, pinia }
 }
 
 async function mountView() {
@@ -400,6 +421,23 @@ describe('ArticleView 申报清单', () => {
     })
   }
 
+  function projectDetailWithoutTag(): ArticleDetail {
+    return detail({
+      category: 'project_application',
+      tags: [{ tag: 'funding', confidence: 0.8, evidence: '补贴', engine: 'llm' }],
+      extractions: {
+        project_application: {
+          program_name: {
+            value: '科技型中小企业技术创新项目',
+            raw_text: '科技型中小企业技术创新项目',
+            confidence: 0.9,
+            verified: true,
+          },
+        },
+      },
+    })
+  }
+
   const checklist = {
     article_id: 'a1',
     title: '关于组织申报2026年度科技型中小企业技术创新项目的通知',
@@ -487,7 +525,7 @@ describe('ArticleView 申报清单', () => {
   })
 
   it('非申报文章不显示申报清单区块，也不请求清单接口', async () => {
-    getArticle.mockResolvedValue(detail())
+    getArticle.mockResolvedValue(detail({ category: 'industry_policy' }))
     getChecklist.mockResolvedValue(null)
     const wrapper = await mountView()
     expect(wrapper.findAll('button').some((node) => node.text().includes('生成申报清单'))).toBe(
@@ -495,6 +533,52 @@ describe('ArticleView 申报清单', () => {
     )
     expect(wrapper.text()).not.toContain('申报准备清单')
     expect(getChecklist).not.toHaveBeenCalled()
+  })
+
+  it('分类为项目申报但未打 project_application 标签时仍显示清单区块并请求清单', async () => {
+    getArticle.mockResolvedValue(projectDetailWithoutTag())
+    getChecklist.mockResolvedValue(checklist)
+    const wrapper = await mountView()
+    expect(getChecklist).toHaveBeenCalledWith('a1')
+    expect(wrapper.text()).toContain('申报准备清单')
+    expect(wrapper.text()).toContain('准备营业执照副本')
+  })
+
+  it('普通用户能看到清单但不显示生成/重新生成按钮', async () => {
+    getArticle.mockResolvedValue(projectDetail())
+    getChecklist.mockResolvedValue(null)
+    const { wrapper, pinia } = await mountViewWithRouter()
+    useAuthStore().applyUser({
+      id: 2,
+      username: 'user1',
+      display_name: '普通用户',
+      department: '',
+      role: 'user',
+      status: 'active',
+      must_change_password: false,
+      last_login_at: null,
+      created_at: '',
+      updated_at: '',
+      is_admin: false,
+    })
+    await flushPromises()
+    expect(pinia).toBeTruthy()
+    expect(wrapper.findAll('button').some((node) => node.text().includes('生成申报清单'))).toBe(
+      false,
+    )
+    expect(wrapper.text()).toContain('可由管理员生成')
+  })
+
+  it('空清单也提供重新生成（force=true）', async () => {
+    getArticle.mockResolvedValue(projectDetail())
+    getChecklist.mockResolvedValue({ ...checklist, items: [] })
+    generateChecklist.mockResolvedValue(checklist)
+    const wrapper = await mountView()
+    const button = wrapper.findAll('button').find((node) => node.text() === '重新生成')
+    expect(button).toBeTruthy()
+    await button!.trigger('click')
+    await flushPromises()
+    expect(generateChecklist).toHaveBeenCalledWith('a1', true)
   })
 
   it('生成期间切换文章时丢弃上一篇文章的迟到响应', async () => {

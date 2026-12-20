@@ -82,9 +82,18 @@ beforeEach(() => {
     sort: 'published_desc',
     undatedExcluded: 0,
   })
-  vi.mocked(categoryStats).mockResolvedValue([{ category: 'project_application', count: 101 }])
+  vi.mocked(categoryStats).mockResolvedValue([
+    { category: 'project_application', count: 101, avg_confidence: 0.9 },
+  ])
   vi.mocked(listCategories).mockResolvedValue([
-    { id: 'project_application', name: '项目申报', count: 101 },
+    {
+      id: 'project_application',
+      name: '项目申报',
+      description: '',
+      keywords: [],
+      tags: [],
+      article_count: 101,
+    },
   ])
   vi.mocked(listRecommendations).mockResolvedValue({
     items: [
@@ -194,6 +203,19 @@ describe('HomeView 推荐与待办', () => {
     const wrapper = await mountHome()
     expect(wrapper.text()).toContain('部分数据加载失败：推荐')
     expect(wrapper.text()).toContain('即将截止的申报')
+    // 推荐失败不能显示成「暂无推荐内容」空态
+    expect(wrapper.text()).toContain('推荐内容加载失败')
+    expect(wrapper.text()).not.toContain('暂无推荐内容')
+  })
+
+  it('公告列表失败时概览卡显示占位而不是误导性的 0', async () => {
+    vi.mocked(listArticles).mockRejectedValue(new Error('公告服务不可用'))
+    const wrapper = await mountHome()
+    const cards = wrapper.findAll('.cards__item')
+    expect(cards[0].find('.cards__placeholder').exists()).toBe(true)
+    expect(cards[1].find('.cards__placeholder').exists()).toBe(true)
+    // 待办卡来自独立接口，仍显示真实数字
+    expect(cards[2].text()).toContain('22')
   })
 
   it('匿名访问显示内容质量口径，并保留申报清单生成入口', async () => {

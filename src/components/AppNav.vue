@@ -56,15 +56,17 @@ const globalKeyword = ref('')
 /** 消息通知（规范模块二（5））：未读数 + 最近通知 */
 const bellOpen = ref(false)
 const bellLoading = ref(false)
+const bellRef = ref<HTMLElement | null>(null)
+const bellBtnRef = ref<{ $el?: HTMLElement } | null>(null)
 const notifications = ref<NotificationItem[]>([])
 const unreadCount = ref(0)
 let bellTimer: ReturnType<typeof setInterval> | null = null
 /** 通知请求序号：全部已读/单条已读会推进版本，迟到的轮询响应不得把已读状态冲回去 */
 let notificationRequestId = 0
 
-async function loadNotifications(): Promise<void> {
+async function loadNotifications(silent = false): Promise<void> {
   const requestId = ++notificationRequestId
-  bellLoading.value = true
+  if (!silent) bellLoading.value = true
   try {
     const page = await listNotifications(10)
     if (requestId !== notificationRequestId) return
@@ -73,7 +75,7 @@ async function loadNotifications(): Promise<void> {
   } catch {
     // 铃铛是辅助信息：后端短暂不可用时不打扰用户，保留上一次成功的数据
   } finally {
-    if (requestId === notificationRequestId) bellLoading.value = false
+    if (requestId === notificationRequestId && !silent) bellLoading.value = false
   }
 }
 
@@ -82,9 +84,33 @@ function toggleBell(): void {
   if (bellOpen.value) void loadNotifications()
 }
 
+function onDocumentPointerDown(event: MouseEvent): void {
+  if (!bellOpen.value) return
+  const target = event.target as Node | null
+  if (target && bellRef.value?.contains(target)) return
+  bellOpen.value = false
+}
+
+function onDocumentKeydown(event: KeyboardEvent): void {
+  if (!bellOpen.value || event.key !== 'Escape') return
+  bellOpen.value = false
+  const el = bellBtnRef.value?.$el ?? (bellBtnRef.value as unknown as HTMLElement | null)
+  el?.focus?.()
+}
+
+function onVisibilityChange(): void {
+  if (document.visibilityState === 'visible') void loadNotifications(true)
+}
+
 onMounted(() => {
-  void loadNotifications()
-  bellTimer = setInterval(() => void loadNotifications(), 60_000)
+  void loadNotifications(true)
+  bellTimer = setInterval(() => {
+    if (document.visibilityState === 'hidden') return
+    void loadNotifications(true)
+  }, 60_000)
+  document.addEventListener('mousedown', onDocumentPointerDown)
+  document.addEventListener('keydown', onDocumentKeydown)
+  document.addEventListener('visibilitychange', onVisibilityChange)
 })
 
 /** 切换账号时必须清掉上一位用户的未读角标与列表，迟到的轮询响应也要作废 */
@@ -97,22 +123,21 @@ watch(
     bellOpen.value = false
     notifications.value = []
     unreadCount.value = 0
-    if (nextUserId !== null) void loadNotifications()
+    if (nextUserId !== null) void loadNotifications(true)
   },
 )
 
 async function openNotification(item: NotificationItem): Promise<void> {
   bellOpen.value = false
   if (!item.read) {
-    try {
-      await markNotificationRead(item.id)
-      notificationRequestId += 1
-      bellLoading.value = false
-      item.read = true
-      unreadCount.value = Math.max(0, unreadCount.value - 1)
-    } catch {
+    // 乐观更新并作废在途轮询，不等待标记接口返回就跳转，避免网络慢时点击无响应
+    notificationRequestId += 1
+    bellLoading.value = false
+    item.read = true
+    unreadCount.value = Math.max(0, unreadCount.value - 1)
+    void markNotificationRead(item.id).catch(() => {
       // 标记失败不阻断跳转：下次打开会重新拉取真实已读状态
-    }
+    })
   }
   await router.push({ name: 'article', params: { id: item.article_id } })
 }
@@ -204,11 +229,11 @@ function submitGlobal(): void {
 }
 
 /** 全局搜索框的 Enter 提交；输入法确认 Enter 不提交 */
-function onGlobalEnter(event: KeyboardEvent): void {
+function onGlobalEnter(event: Event | KeyboardEvent): void {
   // 必须先 preventDefault：输入法确认 Enter 同样会触发表单的隐式提交，
   // 如果不拦住，用户还在选词就被带走一次搜索。
   event.preventDefault()
-  if (isImeConfirming(event)) return
+  if (!(event instanceof KeyboardEvent) || isImeConfirming(event)) return
   submitGlobal()
 }
 
@@ -217,6 +242,9 @@ const foldIcon = computed(() => (collapsed.value ? Expand : Fold))
 onBeforeUnmount(() => {
   if (bellTimer !== null) clearInterval(bellTimer)
   bellTimer = null
+  document.removeEventListener('mousedown', onDocumentPointerDown)
+  document.removeEventListener('keydown', onDocumentKeydown)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
 })
 </script>
 
@@ -224,7 +252,11 @@ onBeforeUnmount(() => {
   <div class="shell" :class="{ 'shell--collapsed': collapsed }">
     <!-- 侧边栏（规范模块二（6）） -->
     <nav class="side" :class="{ 'side--collapsed': collapsed }" aria-label="侧边导航">
-      <RouterLink to="/" class="side__brand">
+      <RouterLink
+        to="/"
+        class="side__brand"
+        :aria-label="collapsed ? '政策情报助手 首页' : undefined"
+      >
         <span class="side__logo" aria-hidden="true">
           <svg viewBox="0 0 32 32" width="26" height="26">
             <rect x="2" y="5" width="28" height="22" rx="4" fill="var(--color-primary)" />
@@ -288,13 +320,16 @@ onBeforeUnmount(() => {
         <div class="nav__right">
           <span class="nav__time num" :title="now.toISOString()">{{ timeText }}</span>
 
-          <div class="nav__bell">
+          <div ref="bellRef" class="nav__bell">
             <el-button
+              ref="bellBtnRef"
               class="nav__bell-btn"
               circle
               text
               :icon="Bell"
               aria-label="消息通知"
+              aria-haspopup="dialog"
+              :aria-expanded="bellOpen"
               @click="toggleBell"
             />
             <span v-if="unreadCount > 0" class="nav__badge" aria-label="未读消息数">{{
@@ -564,6 +599,16 @@ onBeforeUnmount(() => {
   height: auto;
   padding: var(--space-2) var(--space-3);
   white-space: normal;
+}
+
+/* el-button 会把默认插槽再包一层 span，不铺满宽度时纵向布局失效、三项挤成一行 */
+.nav__bell-item :deep(> span) {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
 }
 
 .nav__bell-item--unread {

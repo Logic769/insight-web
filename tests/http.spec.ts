@@ -55,11 +55,11 @@ describe('http 重试策略', () => {
 
   it('请求拦截器注入 Authorization，未登录时保持空', () => {
     setAuthToken('token-1')
-    const authenticated = applyAuthHeader({ headers: {} })
+    const authenticated = applyAuthHeader<{ headers: Record<string, unknown> }>({ headers: {} })
     expect(authenticated.headers.Authorization).toBe('Bearer token-1')
 
     setAuthToken('')
-    const anonymous = applyAuthHeader({ headers: {} })
+    const anonymous = applyAuthHeader<{ headers: Record<string, unknown> }>({ headers: {} })
     expect(anonymous.headers.Authorization).toBeUndefined()
   })
 

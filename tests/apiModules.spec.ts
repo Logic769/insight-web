@@ -95,13 +95,25 @@ describe('generateChecklist', () => {
   it('默认 force=false 并按 id 编码请求', async () => {
     const spy = vi.spyOn(http, 'post').mockResolvedValue({ data: checklist })
     await expect(generateChecklist('abc/123')).resolves.toEqual(checklist)
-    expect(spy).toHaveBeenCalledWith('/v1/articles/abc%2F123/checklist', { force: false })
+    expect(spy).toHaveBeenCalledWith(
+      '/v1/articles/abc%2F123/checklist',
+      { force: false },
+      {
+        timeout: 90_000,
+      },
+    )
   })
 
   it('force=true 时请求重新生成', async () => {
     const spy = vi.spyOn(http, 'post').mockResolvedValue({ data: checklist })
     await expect(generateChecklist('abc123', true)).resolves.toEqual(checklist)
-    expect(spy).toHaveBeenCalledWith('/v1/articles/abc123/checklist', { force: true })
+    expect(spy).toHaveBeenCalledWith(
+      '/v1/articles/abc123/checklist',
+      { force: true },
+      {
+        timeout: 90_000,
+      },
+    )
   })
 })
 

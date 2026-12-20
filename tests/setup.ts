@@ -4,7 +4,7 @@
  * 组件里一旦用到就会在挂载时报错，这里统一补上最小可用实现。
  */
 import { afterEach, vi } from 'vitest'
-import { config } from '@vue/test-utils'
+import { config, enableAutoUnmount } from '@vue/test-utils'
 
 // 路由组件里用了 RouterLink，测试中用桩替掉，避免每个用例都搭一套 router
 config.global.stubs = {
@@ -35,6 +35,9 @@ if (!globalThis.ResizeObserver) {
     disconnect(): void {}
   } as unknown as typeof ResizeObserver
 }
+
+// 每个用例结束后统一卸载组件：视图/导航里的 interval 与事件监听不会跨用例泄漏
+enableAutoUnmount(afterEach)
 
 afterEach(() => {
   localStorage.clear()

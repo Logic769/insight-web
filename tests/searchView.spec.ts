@@ -21,7 +21,10 @@ import ArticleCard from '@/components/ArticleCard.vue'
 
 vi.mock('@/api/search', () => ({ searchArticles: vi.fn() }))
 vi.mock('@/api/articles', () => ({ listArticles: vi.fn() }))
-vi.mock('@/api/sources', () => ({ listSources: vi.fn() }))
+vi.mock('@/api/sources', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/api/sources')>()),
+  listSources: vi.fn(),
+}))
 vi.mock('@/api/industries', () => ({ listIndustries: vi.fn() }))
 vi.mock('@/api/tags', () => ({
   listTags: vi.fn(),
@@ -308,7 +311,30 @@ describe('清除与筛选状态（S16 / S17 回归）', () => {
 
   it('浏览模式页码越界时回退末页并重取一次（N19）', async () => {
     vi.mocked(listArticles).mockResolvedValue({
-      items: [makeItem('b1')],
+      items: [
+        {
+          article_id: 'b1',
+          source: 'ctp_kjb',
+          url: 'https://example.com/b1',
+          title: '关于申报 b1 的通知',
+          published_at: '2026-11-01 09:00:00',
+          published_at_utc: '2026-11-01 01:00:00',
+          content_length: 1200,
+          category: 'project_application',
+          category_confidence: 0.9,
+          category_engine: 'llm',
+          industry: 'next_gen_it',
+          industry_confidence: 0.8,
+          industry_engine: 'llm',
+          tag_engine: 'llm',
+          extract_engine: 'llm',
+          analyzed_at: '2026-11-01 10:00:00',
+          body: null,
+          tags: [],
+          relevance_score: 0.9,
+          relevance_reason: '含申报截止时间与资助额度，信息具体可行动。',
+        },
+      ],
       total: 5,
       limit: 10,
       offset: 0,
@@ -378,14 +404,23 @@ describe('输入法键盘行为', () => {
     expect(wrapper.find('.suggest__item--active').exists()).toBe(true)
   })
 
-  it('无建议时表单提交仍可检索（覆盖普通 Enter 的隐式提交路径）', async () => {
+  it('无建议时普通 Enter 走表单隐式提交仍可检索', async () => {
     vi.mocked(searchArticles).mockResolvedValue(makePayload([]))
     const { wrapper } = await mountAt('/search')
     const input = wrapper.find('#search-input')
-    await input.setValue('项目')
-    await wrapper.find('form.searchbox').trigger('submit')
+    const native = input.element as HTMLInputElement
+    await input.setValue('量子计算')
+    await input.trigger('focus')
+    await settle()
+    // 「量子计算」不在热词/历史里，建议列表应为空，Enter 不被建议导航拦截
+    expect(wrapper.find('.suggest').exists()).toBe(false)
+
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    native.dispatchEvent(enter)
+    // jsdom 不会因 keydown 自动触发表单提交，这里模拟浏览器对未拦截 Enter 的隐式提交
+    if (!enter.defaultPrevented) await wrapper.find('form.searchbox').trigger('submit')
     await settle()
     expect(vi.mocked(searchArticles)).toHaveBeenCalled()
-    expect(vi.mocked(searchArticles).mock.calls[0]![0]).toBe('项目')
+    expect(vi.mocked(searchArticles).mock.calls[0]![0]).toBe('量子计算')
   })
 })

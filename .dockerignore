@@ -2,6 +2,10 @@ node_modules
 dist
 dist-ssr
 coverage
+# 生产证书目录不得进入构建上下文（即便只是 COPY . . 也不应带进镜像层）
+deploy/certs
+backups
+.local
 .git
 .gitignore
 *.log

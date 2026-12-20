@@ -2,10 +2,8 @@
  * 管理控制台 Tab 状态隔离测试。
  * 守护：统计加载失败/仍在加载时不得污染其它 Tab；站点动作失败不得写到切换后的 Tab。
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
-
-enableAutoUnmount(afterEach)
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
 
 const adminApi = vi.hoisted(() => ({
   getAdminStats: vi.fn(),
@@ -200,7 +198,11 @@ describe('AdminView Tab 状态隔离', () => {
     expect(wrapper.text()).toContain('由接口配置维护')
     await wrapper.findAll('.el-dialog .el-button--primary')[0].trigger('click')
     await flushPromises()
-    await new Promise((resolve) => setTimeout(resolve, 350))
+    // 不用固定 sleep 等弹窗过渡：轮询到对话框真正卸载为止，慢环境也不会抖动
+    for (let i = 0; i < 30 && wrapper.find('.el-dialog').exists(); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      await flushPromises()
+    }
 
     expect(wrapper.find('.el-dialog').exists()).toBe(false)
     expect(adminApi.updateAdminSite).toHaveBeenCalledWith(

@@ -76,15 +76,18 @@ const FAVORITE: FavoriteItem = {
 const HISTORY: HistoryItem = { ...FAVORITE, viewed_at: '2026-11-14T06:05:00Z' }
 const PREFS: Preferences = { industries: ['new_energy'], push_enabled: true, digest_time: '09:00' }
 const SITE: AdminSite = {
-  id: 3,
   name: 'ctp_kjb',
   list_url: 'https://www.ctp.gov.cn/kjb/xwzx/list.shtml',
   category: 'news',
   region: '长春',
   timezone: 'Asia/Shanghai',
+  render: false,
   enabled: true,
-  created_at: '2026-11-14T05:40:00Z',
-  updated_at: '2026-11-14T05:40:00Z',
+  item_xpath: '',
+  title_xpath: '',
+  url_xpath: '',
+  date_xpath: '',
+  has_api: false,
 }
 
 beforeEach(() => {
@@ -242,15 +245,15 @@ describe('api/admin', () => {
     await expect(createAdminSite({ name: 'ctp_kjb', list_url: SITE.list_url })).resolves.toEqual(
       SITE,
     )
-    await expect(updateAdminSite(3, { enabled: false })).resolves.toEqual(SITE)
-    await deleteAdminSite(3)
+    await expect(updateAdminSite(SITE.name, { enabled: false })).resolves.toEqual(SITE)
+    await deleteAdminSite(SITE.name)
     expect(post).toHaveBeenCalledWith(
       '/v1/admin/sites',
       { name: 'ctp_kjb', list_url: SITE.list_url },
       { retries: 0 },
     )
-    expect(patch).toHaveBeenCalledWith('/v1/admin/sites/3', { enabled: false })
-    expect(del).toHaveBeenCalledWith('/v1/admin/sites/3', { retries: 0 })
+    expect(patch).toHaveBeenCalledWith('/v1/admin/sites/ctp_kjb', { enabled: false })
+    expect(del).toHaveBeenCalledWith('/v1/admin/sites/ctp_kjb', { retries: 0 })
   })
 
   it('统计看板透传 days', async () => {

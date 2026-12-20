@@ -164,7 +164,9 @@ docker compose up -d web
 - Nginx 已配置 Gzip、`/assets` 一年 immutable 缓存、SPA history 回退，以及 `/api/` 到 `news-insight:8020` 的反向代理。
 - 前端容器需加入后端的 Docker 网络（默认 `news-insight_default`，可通过 `INSIGHT_NETWORK` 覆盖）。
 - 部署到子路径时使用构建参数：`VITE_BASE=/insight/`、`VITE_API_BASE_URL=/insight/api`。
-- Nginx 反代的 `X-API-Key` 来自 `INSIGHT_API_KEY` 环境变量，不会打进前端产物。
+- 生产 Nginx 模板（`deploy/nginx.conf.template`）对 `X-API-Key` 采用「透传优先、回落兜底」：客户端自带 `X-API-Key` 时原样透传，未带时才回落到 `INSIGHT_API_KEY` 环境变量（不会打进前端产物）；未配置 `INSIGHT_API_KEY` 时，客户端自带的 `X-API-Key` 不再被覆盖成空串。
+- 只要部署时配置了 `INSIGHT_API_KEY`，不带 `X-API-Key` 的浏览器请求（只带 `Authorization`）仍会获得服务 key；把这类部署直接暴露到公网时，务必配合登录鉴权或使用只读 key。
+- `INSIGHT_API_KEY` 会写进 Nginx 配置的双引号字符串，值里不要包含 `$`、`"`、`\`，否则渲染后的配置会被 Nginx 当成变量或转义而启动失败。
 
 SPA 部署必须配置 history fallback，否则刷新子路由会 404：
 

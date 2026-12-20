@@ -6,7 +6,7 @@
  */
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { http } from '@/api/http'
-import { listSources, resetSourceCache, type SourceStat } from '@/api/sources'
+import { listSources, resetSourceCache, sourceFilterOf, type SourceStat } from '@/api/sources'
 
 const SAMPLE: SourceStat[] = [
   {
@@ -68,5 +68,32 @@ describe('listSources', () => {
   it('data 缺失时退回空数组，不把 undefined 当列表', async () => {
     vi.spyOn(http, 'get').mockResolvedValue({} as { data: SourceStat[] })
     await expect(listSources()).resolves.toEqual([])
+  })
+
+  it('force=true 时迟到的旧响应不覆盖新缓存，也不清掉新请求句柄', async () => {
+    let resolveOld!: (value: { data: SourceStat[] }) => void
+    let resolveNew!: (value: { data: SourceStat[] }) => void
+    const spy = vi
+      .spyOn(http, 'get')
+      .mockReturnValueOnce(new Promise((resolve) => (resolveOld = resolve)))
+      .mockReturnValueOnce(new Promise((resolve) => (resolveNew = resolve)))
+
+    const oldCall = listSources()
+    const newCall = listSources(true)
+    const fresh = [{ ...SAMPLE[0]!, count: 999 }]
+    resolveNew({ data: fresh })
+    await expect(newCall).resolves.toEqual(fresh)
+    resolveOld({ data: SAMPLE })
+    await oldCall
+    await expect(listSources()).resolves.toEqual(fresh)
+    expect(spy).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('sourceFilterOf', () => {
+  it('优先返回后端给的 source_filter，缺失时退回 source', () => {
+    expect(sourceFilterOf({ source: '', source_filter: '__unlabeled__' })).toBe('__unlabeled__')
+    expect(sourceFilterOf({ source: 'ctp_kjb' })).toBe('ctp_kjb')
+    expect(sourceFilterOf({ source: 'ctp_kjb', source_filter: '' })).toBe('ctp_kjb')
   })
 })

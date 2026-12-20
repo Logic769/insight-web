@@ -13,7 +13,10 @@ import type { ArticleListItem, ArticleListPage } from '@/api/articles'
 import ArticleCard from '@/components/ArticleCard.vue'
 
 vi.mock('@/api/articles', () => ({ listArticles: vi.fn() }))
-vi.mock('@/api/sources', () => ({ listSources: vi.fn() }))
+vi.mock('@/api/sources', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/api/sources')>()),
+  listSources: vi.fn(),
+}))
 vi.mock('@/api/industries', () => ({ listIndustries: vi.fn() }))
 
 const { listArticles } = await import('@/api/articles')
@@ -215,16 +218,22 @@ describe('二级筛选叠加', () => {
     await flushPromises()
     const dateInputs = wrapper.findAllComponents({ name: 'ElDatePicker' })
     expect(dateInputs).toHaveLength(2)
-
     dateInputs[0]!.vm.$emit('update:modelValue', '2026-11-10')
     dateInputs[0]!.vm.$emit('change', '2026-11-10')
     await flushPromises()
+    // 只填开始日期是合法区间，会正常取数；把结束日期改成更早的倒置值后不得再发任何请求
+    const callsBefore = vi.mocked(listArticles).mock.calls.length
     dateInputs[1]!.vm.$emit('update:modelValue', '2026-11-01')
     dateInputs[1]!.vm.$emit('change', '2026-11-01')
     await flushPromises()
 
     expect(wrapper.find('.adv-error').exists()).toBe(true)
     expect(wrapper.findAll('.card')).toHaveLength(0)
+    expect(vi.mocked(listArticles).mock.calls.length).toBe(callsBefore)
+    for (const call of vi.mocked(listArticles).mock.calls) {
+      const opts = (call[0] ?? {}) as Record<string, unknown>
+      expect(String(opts.published_from ?? '') <= String(opts.published_to ?? '')).toBe(true)
+    }
   })
 })
 

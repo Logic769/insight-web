@@ -18,7 +18,7 @@
  * URL 上的 q / category / source / from / to / sort / high 是唯一真相来源，
  * 刷新、分享、浏览器前进后退都能还原同一状态。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ArrowDown } from '@element-plus/icons-vue'
 import AppPager from '@/components/AppPager.vue'
@@ -28,7 +28,7 @@ import SkeletonList from '@/components/SkeletonList.vue'
 import { searchArticles, type SearchPayload, type SearchSort } from '@/api/search'
 import { listArticles } from '@/api/articles'
 import { listIndustries, type IndustryStat } from '@/api/industries'
-import { listSources, type SourceStat } from '@/api/sources'
+import { listSources, sourceFilterOf, type SourceStat } from '@/api/sources'
 import { useLatestRequest } from '@/composables/useLatestRequest'
 import { CATEGORY_ORDER, categoryName } from '@/constants/categories'
 import { sourceName } from '@/constants/sources'
@@ -48,6 +48,7 @@ interface CardItem {
   title: string
   source: string
   published_at: string | null
+  published_at_utc: string | null
   category: string | null
   industry: string | null
   /** 文章级语义相关度（0-1） */
@@ -108,8 +109,13 @@ const error = ref('')
 const page = ref(1)
 /** 规范模块三：默认每页 10 条，可切 10/20/50 */
 const pageSize = ref(10)
-/** 历史搜索（最多 10 条，规范模块五（1）） */
-const searchHistory = ref<string[]>(readJson<string[]>(STORAGE_KEYS.SEARCH_HISTORY, []))
+/** 历史搜索（最多 10 条，规范模块五（1））；localStorage 可能被写成 null/对象，只接受字符串数组 */
+function readSearchHistory(): string[] {
+  const raw = readJson<unknown>(STORAGE_KEYS.SEARCH_HISTORY, [])
+  if (!Array.isArray(raw)) return []
+  return raw.filter((item): item is string => typeof item === 'string' && item !== '').slice(0, 10)
+}
+const searchHistory = ref<string[]>(readSearchHistory())
 /** 本次检索耗时（毫秒），规范模块五（6）要求展示 */
 const elapsedMs = ref<number | null>(null)
 /** 高级搜索里的「仅看高相关度」：按文章级语义相关度过滤，并下推 min_relevance 给后端 */
@@ -142,8 +148,15 @@ const browseCategory = computed(() =>
     : '',
 )
 
+/** 每分钟推进一次的"当前时间"，让「近 7/30 天」跨过午夜后能自动换到新窗口 */
+const clock = ref(Date.now())
+let clockTimer: ReturnType<typeof setInterval> | null = null
+
 /** 当前生效的时间区间（YYYY-MM-DD，空串表示不限） */
-const activeRange = computed(() => resolveRange(timeRange.value, customFrom.value, customTo.value))
+const activeRange = computed(() => {
+  void clock.value
+  return resolveRange(timeRange.value, customFrom.value, customTo.value)
+})
 /** 自定义范围起止颠倒：不拦的话后端按 [from, to) 返回空集，用户以为是没数据 */
 const rangeInvalid = computed(() => isRangeInverted(activeRange.value))
 
@@ -168,6 +181,7 @@ const allSearchItems = computed<CardItem[]>(() => {
       title: item.title,
       source: item.source,
       published_at: item.published_at,
+      published_at_utc: item.published_at_utc,
       category: item.category,
       industry: item.industry,
       score: item.relevance_score ?? null,
@@ -338,8 +352,16 @@ function pickSuggestion(word: string): void {
   submit()
 }
 
+/** 继续输入时重新展开建议列表（点选建议后 suggestOpen 已被关掉） */
+function onKeywordInput(): void {
+  suggestIndex.value = -1
+  suggestOpen.value = keyword.value.trim() !== ''
+}
+
 /** ↑/↓ 在建议间移动，Enter 选中，Esc 关闭（规范要求键盘可达） */
-function onInputKeydown(event: KeyboardEvent): void {
+function onInputKeydown(evt: Event | KeyboardEvent): void {
+  if (!(evt instanceof KeyboardEvent)) return
+  const event = evt
   // 输入法组合期间的 ↑/↓/Enter 属于候选词操作，不能拿来做建议导航或提交。
   // Enter 仍要 preventDefault，否则会触发表单的隐式提交。
   // keyCode 229 只在 Enter 上当作输入法确认：部分移动端虚拟键盘对方向键
@@ -358,7 +380,11 @@ function onInputKeydown(event: KeyboardEvent): void {
   } else if (event.key === 'ArrowUp') {
     event.preventDefault()
     suggestOpen.value = true
-    suggestIndex.value = (suggestIndex.value - 1 + list.length) % list.length
+    // 从「无选中」按 ↑ 应该落到最后一项，而不是跳过它落到倒数第二项
+    suggestIndex.value =
+      suggestIndex.value < 0
+        ? list.length - 1
+        : (suggestIndex.value - 1 + list.length) % list.length
   } else if (event.key === 'Escape') {
     suggestOpen.value = false
     suggestIndex.value = -1
@@ -519,6 +545,18 @@ function syncAndRun(): void {
 
 async function run(): Promise<void> {
   const requestId = latest.next()
+  // 自定义区间倒置：后端会返回空集，用户会误以为真的没数据；不发请求，由状态行提示接管。
+  // 放在这里而不是只在日期变更时拦：改其它筛选/排序同样会走到 run()。
+  if (rangeInvalid.value) {
+    loading.value = false
+    error.value = ''
+    payload.value = null
+    elapsedMs.value = null
+    browseItems.value = []
+    browseTotal.value = 0
+    browseUndated.value = 0
+    return
+  }
   loading.value = true
   error.value = ''
   try {
@@ -533,7 +571,7 @@ async function run(): Promise<void> {
         publishedFrom: range.from || undefined,
         publishedTo: range.to || undefined,
         minRelevance: highRelevanceOnly.value ? HIGH_RELEVANCE_FILTER_SCORE : undefined,
-        sort: sort.value,
+        sort: effectiveSort.value,
       })
       if (!latest.isCurrent(requestId)) return
       payload.value = result
@@ -562,6 +600,7 @@ async function run(): Promise<void> {
         title: item.title,
         source: item.source,
         published_at: item.published_at,
+        published_at_utc: item.published_at_utc,
         category: item.category,
         industry: item.industry,
         // 浏览模式也展示文章级语义相关度，分类置信度不冒充评分
@@ -669,10 +708,28 @@ function clampSearchPage(): void {
   void router.replace({ query: nextQuery })
 }
 
+/** 浏览模式（无关键词）只支持单个大类：多选时收敛成第一个，并把替换关系明说 */
+function convergeBrowseCategories(): void {
+  if (selectedCategories.value.length <= 1) return
+  const first = selectedCategories.value[0]
+  selectedCategories.value = [first]
+  categoryHint.value =
+    '浏览模式一次只看一个大类，已按「' +
+    categoryName(first) +
+    '」筛选；输入关键词后可多选大类检索。'
+}
+
 function submit(): void {
   const q = keyword.value.trim()
   submitted.value = q
+  suggestOpen.value = false
+  suggestIndex.value = -1
   categoryHint.value = ''
+  if (!q) {
+    // 无关键词时「仅看高相关度」不可用，必须复位，否则复选框会变成「勾选且禁用」
+    highRelevanceOnly.value = false
+    convergeBrowseCategories()
+  }
   page.value = 1
   syncAndRun()
 }
@@ -722,22 +779,22 @@ function industryName(id: string): string {
 
 function setTimeRange(value: TimeRange): void {
   const previous = timeRange.value
+  // 自定义范围在用户填完日期前不重复发请求：仍停在「自定义」且两个日期都空时，
+  // 请求参数没有任何变化，再发一次只会白白多一次往返；页码也不该被重置。
+  if (value === 'custom' && previous === value && !customFrom.value && !customTo.value) return
   timeRange.value = value
   page.value = 1
-  // 自定义范围在用户填完日期前不重复发请求：仍停在「自定义」且两个日期都空时，
-  // 请求参数没有任何变化，再发一次只会白白多一次往返。
-  //
-  // 但**必须**只在「真的没变化」时跳过：从「近 7 天」切到「自定义」时区间被清空，
-  // 请求口径变了（时间条件消失），此时不重新取数就会出现「页码显示第 1 页、
-  // 列表还是第 2 页数据」——用户看到的两份信息互相矛盾，比多一次请求糟得多。
-  if (value === 'custom' && !customFrom.value && !customTo.value && previous === value) return
+  // 切到快捷项/全部时间时清掉旧的自定义日期，免得再切回自定义时复用旧区间
+  if (value !== 'custom') {
+    customFrom.value = ''
+    customTo.value = ''
+  }
   syncAndRun()
 }
 
 function onCustomDateChange(): void {
   if (timeRange.value !== 'custom') timeRange.value = 'custom'
   page.value = 1
-  if (rangeInvalid.value) return
   syncAndRun()
 }
 
@@ -789,6 +846,7 @@ function clear(): void {
   categoryHint.value = ''
   // high 依赖关键词，清空关键词后必须一并清掉；否则落到浏览模式会出现「勾选且禁用」的自相矛盾状态
   highRelevanceOnly.value = false
+  convergeBrowseCategories()
   page.value = 1
   syncAndRun()
 }
@@ -796,6 +854,9 @@ function clear(): void {
 /** 只翻页不改筛选：写完 URL 再决定要不要重新取数（浏览模式是服务端分页） */
 function applyPaging(): void {
   const state = currentState()
+  // 浏览模式把降级后的排序写进了 URL，本地 sort 也要同步成同一个值，
+  // 否则刷新前后（以及之后加关键词检索时）的排序口径不一致
+  sort.value = state.sort
   // 先记下签名，这样下面 router.replace 触发的 applyFromRoute 会认为状态已知、
   // 不会再 run 一次（否则浏览模式每次翻页都发两次请求）
   appliedSignature = signatureOf(state)
@@ -824,8 +885,18 @@ function changePageSize(size: number): void {
 // 用户手动切换开关时由 onHighChange 自己重置页码，够用。
 watch(() => route.fullPath, applyFromRoute)
 
+onBeforeUnmount(() => {
+  if (clockTimer !== null) {
+    clearInterval(clockTimer)
+    clockTimer = null
+  }
+})
+
 onMounted(() => {
   void applyFromRoute()
+  clockTimer = setInterval(() => {
+    clock.value = Date.now()
+  }, 60_000)
   // 词表加载失败不影响检索，命中标签会退回显示标签 id
   void listTags()
     .then((list) => {
@@ -873,6 +944,7 @@ onMounted(() => {
           :aria-activedescendant="suggestIndex >= 0 ? `search-suggest-${suggestIndex}` : undefined"
           @focus="suggestOpen = true"
           @blur="onInputBlur"
+          @input="onKeywordInput"
           @keydown="onInputKeydown"
         />
         <ul
@@ -986,14 +1058,14 @@ onMounted(() => {
         <div class="adv-row__body">
           <el-button
             v-for="item in sources"
-            :key="item.source"
+            :key="sourceFilterOf(item)"
             size="small"
             round
-            :type="selectedSources.includes(item.source) ? 'primary' : 'default'"
-            :aria-pressed="selectedSources.includes(item.source)"
-            @click="toggleSource(item.source)"
+            :type="selectedSources.includes(sourceFilterOf(item)) ? 'primary' : 'default'"
+            :aria-pressed="selectedSources.includes(sourceFilterOf(item))"
+            @click="toggleSource(sourceFilterOf(item))"
           >
-            {{ sourceName(item.source) }}
+            {{ sourceName(sourceFilterOf(item)) }}
             <span class="chip__count">{{ item.count }}</span>
           </el-button>
           <span v-if="!sources.length" class="adv-hint">暂无可选来源</span>
@@ -1115,6 +1187,7 @@ onMounted(() => {
           :title="card.title"
           :source="card.source"
           :published-at="card.published_at"
+          :published-at-utc="card.published_at_utc"
           :category="card.category"
           :industry="card.industry"
           :industry-name="card.industry ? industryName(card.industry) : ''"

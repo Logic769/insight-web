@@ -74,5 +74,6 @@ const SOURCE_NAMES: Record<string, string> = {
 
 export function sourceName(source: string | null | undefined): string {
   if (!source) return '未知来源'
-  return SOURCE_NAMES[source] ?? source
+  // 用 hasOwn 查表：source 可能来自 URL 查询参数，不能把 toString/constructor 这类原型属性当名称
+  return Object.hasOwn(SOURCE_NAMES, source) ? SOURCE_NAMES[source] : source
 }

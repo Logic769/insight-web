@@ -50,4 +50,41 @@ describe('listIndustries', () => {
     vi.spyOn(http, 'get').mockResolvedValue({} as { data: IndustryStat[] })
     await expect(listIndustries()).resolves.toEqual([])
   })
+
+  it('并发调用共用同一个在飞请求', async () => {
+    const spy = vi.spyOn(http, 'get').mockResolvedValue({ data: ITEMS })
+    const [a, b] = await Promise.all([listIndustries(), listIndustries()])
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(a).toEqual(b)
+  })
+
+  it('请求失败不写缓存，下次还能重试', async () => {
+    const spy = vi
+      .spyOn(http, 'get')
+      .mockRejectedValueOnce(new Error('boom'))
+      .mockResolvedValueOnce({ data: ITEMS })
+    await expect(listIndustries()).rejects.toThrow('boom')
+    await expect(listIndustries()).resolves.toEqual(ITEMS)
+    expect(spy).toHaveBeenCalledTimes(2)
+  })
+
+  it('force=true 时迟到的旧响应不覆盖新缓存', async () => {
+    let resolveOld!: (value: { data: IndustryStat[] }) => void
+    let resolveNew!: (value: { data: IndustryStat[] }) => void
+    const spy = vi
+      .spyOn(http, 'get')
+      .mockReturnValueOnce(new Promise((resolve) => (resolveOld = resolve)))
+      .mockReturnValueOnce(new Promise((resolve) => (resolveNew = resolve)))
+
+    const oldCall = listIndustries()
+    const newCall = listIndustries(true)
+    const fresh = [{ ...ITEMS[0]!, article_count: 999 }]
+    resolveNew({ data: fresh })
+    await expect(newCall).resolves.toEqual(fresh)
+    resolveOld({ data: ITEMS })
+    await oldCall
+    // 缓存里必须是最新一代的结果，而不是迟到的旧响应
+    await expect(listIndustries()).resolves.toEqual(fresh)
+    expect(spy).toHaveBeenCalledTimes(2)
+  })
 })

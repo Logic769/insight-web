@@ -26,6 +26,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useNarrowViewport } from '@/composables/useNarrowViewport'
+import { useAuthStore } from '@/stores/auth'
 import MarkdownIt from 'markdown-it'
 import { Star, StarFilled } from '@element-plus/icons-vue'
 import EmptyState from '@/components/EmptyState.vue'
@@ -44,7 +45,7 @@ import { addFavorite, removeFavorite } from '@/api/account'
 import { listTags, tagName, type TagDef } from '@/api/tags'
 import { categoryName } from '@/constants/categories'
 import { sourceName } from '@/constants/sources'
-import { formatDateTime, formatNumber, scoreToPercent } from '@/utils/format'
+import { displayPublishedAt, formatDateTime, formatNumber, scoreToPercent } from '@/utils/format'
 import { highRelevanceSummary } from '@/utils/relevance'
 
 const md = new MarkdownIt({ html: false, linkify: true, breaks: true })
@@ -342,37 +343,56 @@ async function loadRelated(id: string, category: string | null, requestId: numbe
 const checklistOpen = ref(false)
 const checklistLoading = ref(false)
 const checklistError = ref('')
+/** 初始 GET 是否在途：在途时不让生成按钮抢跑，避免旧请求被作废 */
+const checklistFetching = ref(false)
+/** 生成请求序号：只用于作废上一轮生成，不牵动初始 GET */
+let generateRequestId = 0
 
-/** 与后端 checklist_service 的适用条件一致：命中申报标签且有抽取块 */
-const isProjectArticle = computed(
-  () => article.value?.tags.some((item) => item.tag === 'project_application') ?? false,
-)
+const auth = useAuthStore()
+const isAdmin = computed(() => auth.isAdmin)
+
+/**
+ * 与后端 checklist_service.checklist_input_from_detail 的适用条件一致：
+ * 分类存在时以分类为准（必须是 project_application）；分类缺失的旧数据才回退看标签。
+ */
+const isChecklistApplicable = computed(() => {
+  const detail = article.value
+  if (!detail) return false
+  const category = (detail.category ?? '').trim()
+  if (category) return category === 'project_application'
+  return detail.tags.some((item) => item.tag === 'project_application')
+})
 const canGenerateChecklist = computed(
   () =>
-    isProjectArticle.value &&
+    isChecklistApplicable.value &&
     Boolean(article.value?.extractions?.project_application) &&
     Boolean(article.value?.body?.trim()),
 )
+/** 已有清单对象（哪怕是空清单）：空清单也要能走 force=true 重新生成 */
+const hasChecklist = computed(() => checklist.value !== null)
 
 async function generateChecklistAction(force = false): Promise<void> {
   const item = article.value
   if (!item || checklistLoading.value) return
   const targetId = item.article_id
-  const requestId = ++checklistRequestId
+  const requestId = ++generateRequestId
   checklistLoading.value = true
   checklistError.value = ''
   try {
     const result = await generateChecklist(targetId, force)
     // 生成期间可能已切换文章或开始新一轮生成：旧响应绝不能写到当前页面
-    if (requestId !== checklistRequestId || article.value?.article_id !== targetId) return
+    if (requestId !== generateRequestId || article.value?.article_id !== targetId) return
+    // 生成成功才作废在途的初始 GET：失败时初始 GET 的结果仍然有效
+    checklistRequestId += 1
+    checklistFetching.value = false
     checklist.value = result
     checklistOpen.value = true
   } catch (err) {
-    if (requestId === checklistRequestId && article.value?.article_id === targetId) {
+    if (requestId === generateRequestId && article.value?.article_id === targetId) {
       checklistError.value = err instanceof Error ? err.message : '申报清单生成失败'
     }
   } finally {
-    if (requestId === checklistRequestId && article.value?.article_id === targetId) {
+    if (requestId === generateRequestId && article.value?.article_id === targetId) {
       checklistLoading.value = false
     }
   }
@@ -387,7 +407,7 @@ function downloadChecklist(): void {
   const lines = [
     item.title,
     '来源：' + sourceName(item.source),
-    '发布时间：' + formatDateTime(item.published_at),
+    '发布时间：' + formatDateTime(displayPublishedAt(item.published_at, item.published_at_utc)),
     '原文：' + item.url,
     '',
     '申报准备清单：',
@@ -420,6 +440,7 @@ async function load(id: string): Promise<void> {
   checklistOpen.value = false
   checklistError.value = ''
   checklistLoading.value = false
+  checklistFetching.value = false
   try {
     const detail = await getArticle(id)
     if (requestId !== loadRequestId) return
@@ -433,8 +454,9 @@ async function load(id: string): Promise<void> {
         if (requestId === loadRequestId) tagDefs.value = defs
       })
       .catch(() => undefined)
-    // 非项目申报文章没有清单，直接不发请求：既省一次往返，也避免必然的 404 出现在控制台
-    if (detail.tags.some((item) => item.tag === 'project_application')) {
+    // 不适用清单的文章直接不发请求：既省一次往返，也避免必然的 404 出现在控制台
+    if (isChecklistApplicable.value) {
+      checklistFetching.value = true
       void getChecklist(id)
         .then((result) => {
           // 生成成功会推进 checklistRequestId，迟到的 404/null 不得清空新生成的清单
@@ -443,6 +465,11 @@ async function load(id: string): Promise<void> {
           }
         })
         .catch(() => undefined)
+        .finally(() => {
+          if (requestId === loadRequestId && checklistRequest === checklistRequestId) {
+            checklistFetching.value = false
+          }
+        })
     }
     void loadRelated(id, detail.category, requestId)
   } catch (err) {
@@ -497,7 +524,9 @@ watch(
             <el-tag effect="light">{{ categoryName(article.category) }}</el-tag>
           </RouterLink>
           <span>{{ sourceName(article.source) }}</span>
-          <span>{{ formatDateTime(article.published_at) }}</span>
+          <span>{{
+            formatDateTime(displayPublishedAt(article.published_at, article.published_at_utc))
+          }}</span>
           <span
             >约 <span class="num">{{ formatNumber(article.content_length) }}</span> 字</span
           >
@@ -551,30 +580,35 @@ watch(
         <p class="card__note">以上字段由模型从正文中抽取，标「待核验」的请以原文为准。</p>
       </el-card>
 
-      <el-card v-if="checklist?.items.length || isProjectArticle" class="card" shadow="never">
+      <el-card v-if="hasChecklist || isChecklistApplicable" class="card" shadow="never">
         <template #header>
           <div class="card__head">
             <span class="card__title">申报准备清单</span>
             <div v-if="checklist?.items.length" class="card__actions">
               <el-button @click="checklistOpen = true">弹窗查看</el-button>
-              <el-button :loading="checklistLoading" @click="generateChecklistAction(true)">
+              <el-button
+                v-if="isAdmin"
+                :loading="checklistLoading"
+                @click="generateChecklistAction(true)"
+              >
                 重新生成
               </el-button>
               <el-button type="primary" @click="downloadChecklist">下载清单</el-button>
             </div>
-            <div v-else-if="canGenerateChecklist" class="card__actions">
+            <div v-else-if="isAdmin && canGenerateChecklist" class="card__actions">
               <el-button
                 type="primary"
                 :loading="checklistLoading"
-                @click="generateChecklistAction(false)"
+                @click="generateChecklistAction(hasChecklist)"
               >
-                {{ checklistLoading ? '生成中…' : '生成申报清单' }}
+                {{ checklistLoading ? '生成中…' : hasChecklist ? '重新生成' : '生成申报清单' }}
               </el-button>
             </div>
           </div>
         </template>
         <p v-if="checklistError" class="card__error" role="alert">{{ checklistError }}</p>
-        <template v-if="checklist?.items.length">
+        <p v-if="checklistFetching && !checklistLoading" class="card__note">正在读取清单…</p>
+        <template v-else-if="checklist?.items.length">
           <ol class="checklist">
             <li v-for="(item, index) in checklist.items" :key="index" class="checklist__item">
               <span class="checklist__index num">{{ index + 1 }}</span>
@@ -586,12 +620,26 @@ watch(
                 <span class="checklist__basis" :class="`checklist__basis--${item.basis}`">
                   {{ item.basis === 'excerpt' ? '原文依据' : '建议步骤' }}
                 </span>
+                <span
+                  class="checklist__basis"
+                  :class="
+                    item.verified ? 'checklist__basis--excerpt' : 'checklist__basis--suggested'
+                  "
+                >
+                  {{ item.verified ? '已核验' : '待核验' }}
+                </span>
               </div>
             </li>
           </ol>
         </template>
-        <p v-else-if="canGenerateChecklist" class="card__note">
+        <p v-else-if="hasChecklist" class="card__note">
+          该公告的申报清单为空，{{ isAdmin ? '可点「重新生成」重试。' : '请联系管理员重新生成。' }}
+        </p>
+        <p v-else-if="canGenerateChecklist && isAdmin" class="card__note">
           该公告已抽取到申报要素，可按需生成可执行的准备清单。
+        </p>
+        <p v-else-if="canGenerateChecklist" class="card__note">
+          该公告已抽取到申报要素，可由管理员生成申报准备清单。
         </p>
         <p v-else class="card__note">
           该公告命中申报类但未抽取到可用的申报要素，暂无法生成清单，请查看原文核对。
@@ -649,6 +697,7 @@ watch(
             :title="item.title"
             :source="item.source"
             :published-at="item.published_at"
+            :published-at-utc="item.published_at_utc"
             :category="item.category"
             :score="item.relevance_score ?? null"
             :summary="highRelevanceSummary(item.relevance_score, item.relevance_reason)"
@@ -690,6 +739,12 @@ watch(
             <p v-if="item.source_text" class="checklist__source">依据：{{ item.source_text }}</p>
             <span class="checklist__basis" :class="`checklist__basis--${item.basis}`">
               {{ item.basis === 'excerpt' ? '原文依据' : '建议步骤' }}
+            </span>
+            <span
+              class="checklist__basis"
+              :class="item.verified ? 'checklist__basis--excerpt' : 'checklist__basis--suggested'"
+            >
+              {{ item.verified ? '已核验' : '待核验' }}
             </span>
           </div>
         </li>

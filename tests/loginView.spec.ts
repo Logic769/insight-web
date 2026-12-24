@@ -38,6 +38,15 @@ const USER = {
   is_admin: true,
 }
 
+const REGULAR_USER = {
+  ...USER,
+  id: 2,
+  username: 'alice',
+  display_name: 'Alice',
+  role: 'user',
+  is_admin: false,
+}
+
 function makeRouter() {
   return createRouter({
     history: createMemoryHistory(),
@@ -87,7 +96,7 @@ describe('LoginView', () => {
     loginMock.mockResolvedValue({
       token: 'tok-1',
       expires_at: '',
-      user: { ...USER, must_change_password: true },
+      user: { ...REGULAR_USER, must_change_password: true },
     })
     const { wrapper, router } = await mountLogin()
     await fillAndSubmit(wrapper)
@@ -102,15 +111,37 @@ describe('LoginView', () => {
     expect(router.currentRoute.value.path).toBe('/admin')
   })
 
-  it('站外 redirect 被忽略，回退到站内默认页', async () => {
+  it('管理员临时密码账号从管理员入口登录后先去改密', async () => {
+    loginMock.mockResolvedValue({
+      token: 'tok-1',
+      expires_at: '',
+      user: { ...USER, must_change_password: true },
+    })
+    const { wrapper, router } = await mountLogin('/admin-login')
+    await fillAndSubmit(wrapper)
+    expect(router.currentRoute.value.name).toBe('profile')
+    expect(router.currentRoute.value.query.tab).toBe('password')
+  })
+
+  it('管理员账号从普通入口登录会被拒绝并引导到管理员入口', async () => {
     loginMock.mockResolvedValue({ token: 'tok-1', expires_at: '', user: USER })
+    logoutMock.mockResolvedValue(undefined)
+    const { wrapper, router } = await mountLogin('/login')
+    await fillAndSubmit(wrapper)
+    expect(router.currentRoute.value.name).toBe('login')
+    expect(wrapper.text()).toContain('请点击「管理员登录」')
+    expect(useAuthStore().isLoggedIn).toBe(false)
+  })
+
+  it('站外 redirect 被忽略，回退到站内默认页', async () => {
+    loginMock.mockResolvedValue({ token: 'tok-1', expires_at: '', user: REGULAR_USER })
     const { wrapper, router } = await mountLogin('/login?redirect=//evil.example/x')
     await fillAndSubmit(wrapper)
     expect(router.currentRoute.value.path).toBe('/')
   })
 
   it('站内 redirect 被保留', async () => {
-    loginMock.mockResolvedValue({ token: 'tok-1', expires_at: '', user: USER })
+    loginMock.mockResolvedValue({ token: 'tok-1', expires_at: '', user: REGULAR_USER })
     const { wrapper, router } = await mountLogin('/login?redirect=/search?q=申报')
     await fillAndSubmit(wrapper)
     expect(router.currentRoute.value.path).toBe('/search')
@@ -137,5 +168,100 @@ describe('LoginView', () => {
     expect(router.currentRoute.value.name).toBe('admin-login')
     expect(wrapper.text()).toContain('没有管理员权限')
     expect(useAuthStore().isLoggedIn).toBe(false)
+  })
+
+  it('普通登录页展示管理员入口，点击后切换到管理员表单', async () => {
+    const { wrapper, router } = await mountLogin('/login')
+    expect(wrapper.text()).toContain('政策情报与项目申报智能助手')
+    const link = wrapper.find('.login__admin-entry')
+    expect(link.text()).toContain('管理员登录')
+
+    await link.trigger('click')
+    await flushPromises()
+    await flushPromises()
+    expect(router.currentRoute.value.name).toBe('admin-login')
+    expect(wrapper.text()).toContain('管理员账号')
+    expect(wrapper.text()).toContain('登录管理控制台')
+    expect(wrapper.text()).toContain('返回普通登录')
+  })
+
+  it('管理员入口的返回链接保留 redirect 参数', async () => {
+    const { wrapper } = await mountLogin('/admin-login?redirect=/admin/users')
+    const link = wrapper.find('.login__admin-entry')
+    const href = decodeURIComponent(link.attributes('href') ?? '')
+    expect(href).toContain('/login')
+    expect(href).toContain('redirect=/admin/users')
+  })
+
+  it('切换登录入口会清空输入与上一次的错误提示', async () => {
+    loginMock.mockRejectedValue(new Error('boom'))
+    const { wrapper, router } = await mountLogin('/login')
+    await fillAndSubmit(wrapper)
+    expect(wrapper.text()).toContain('网络异常')
+
+    await router.push('/admin-login')
+    await flushPromises()
+    const inputs = wrapper.findAll('input')
+    expect((inputs[0]!.element as HTMLInputElement).value).toBe('')
+    expect((inputs[1]!.element as HTMLInputElement).value).toBe('')
+    expect(wrapper.text()).not.toContain('网络异常')
+  })
+
+  it('提交中禁用入口切换，迟到响应不会污染新入口', async () => {
+    let rejectLogin: (reason?: unknown) => void = () => {}
+    loginMock.mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectLogin = reject
+        }),
+    )
+    const { wrapper, router } = await mountLogin('/login')
+    const inputs = wrapper.findAll('input')
+    await inputs[0]!.setValue('alice')
+    await inputs[1]!.setValue('secret123')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    await flushPromises()
+    expect(wrapper.find('.login__submit').text()).toContain('登录中')
+    const entry = wrapper.find('.login__admin-entry')
+    expect(entry.element.tagName).toBe('SPAN')
+    expect(entry.attributes('aria-disabled')).toBe('true')
+
+    // 浏览器前进/后退等程序化跳转仍可能切换入口
+    await router.push('/admin-login')
+    await flushPromises()
+    rejectLogin(new Error('boom'))
+    await flushPromises()
+    await flushPromises()
+    expect(wrapper.find('.login__submit').text()).not.toContain('登录中')
+    expect(wrapper.text()).not.toContain('网络异常')
+  })
+
+  it('提交中切换入口后迟到的成功响应会清掉会话', async () => {
+    let resolveLogin: (value: unknown) => void = () => {}
+    loginMock.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveLogin = resolve
+        }),
+    )
+    logoutMock.mockResolvedValue(undefined)
+    const { wrapper, router } = await mountLogin('/login')
+    const inputs = wrapper.findAll('input')
+    await inputs[0]!.setValue('alice')
+    await inputs[1]!.setValue('secret123')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    await flushPromises()
+
+    await router.push('/admin-login')
+    await flushPromises()
+    resolveLogin({ token: 'tok-1', expires_at: '', user: REGULAR_USER })
+    await flushPromises()
+    await flushPromises()
+    expect(logoutMock).toHaveBeenCalled()
+    expect(useAuthStore().isLoggedIn).toBe(false)
+    expect(router.currentRoute.value.name).toBe('admin-login')
+    expect(wrapper.find('.login__submit').text()).not.toContain('登录中')
   })
 })

@@ -1,280 +1,172 @@
 # insight-web
 
-> Vite + Vue 3 + TypeScript 项目骨架，开箱即用。
+「政策情报与项目申报智能助手」前端，基于 Vue 3 + TypeScript + Vite 构建。
+
+本项目是 `news-insight` 分析服务的 Web 前端，提供政策与项目申报公告的分类浏览、信息检索、公告详情、申报清单、个性化推荐及管理控制台。
+
+## 目录
+
+- [功能特性](#功能特性)
+- [技术栈](#技术栈)
+- [环境要求](#环境要求)
+- [快速开始](#快速开始)
+- [常用脚本](#常用脚本)
+- [页面与路由](#页面与路由)
+- [项目结构](#项目结构)
+- [测试](#测试)
+- [构建与部署](#构建与部署)
+- [贡献指南](#贡献指南)
+- [相关项目](#相关项目)
+- [许可证](#许可证)
+
+## 功能特性
+
+- **登录与权限**：账号密码登录、登录态持久化、路由登录守卫、管理员 / 普通用户角色权限、临时密码强制改密
+- **首页总览**：今日新增、近 7 天高相关度公告、待办申报事项、Top 10 个性化推荐，数据每 5 分钟自动刷新
+- **分类浏览**：六大一级分类（项目申报 / 行业政策 / 人才申报 / 企业资质申报 / 资金补贴 / 其他）的统计与最新文章
+- **信息检索**：关键词检索、分类 / 行业 / 来源 / 发布时间筛选、相关度排序、高相关要素摘要
+- **公告详情**：标签、抽取字段、申报准备清单、正文、原文链接
+- **个人中心**：个人资料、收藏、浏览历史、个性化设置、搜索历史、修改密码
+- **管理控制台**：统计看板、站点管理、账号管理、操作日志
+- **消息通知**：通知列表、未读计数、已读 / 全部已读
+- **响应式与无障碍**：桌面 / 移动端适配、键盘操作与语义化标签
+
+## 技术栈
+
+| 类别 | 技术 | 版本 |
+|---|---|---|
+| 框架 | Vue | 3.5 |
+| 语言 | TypeScript | ~6.0 |
+| 构建 | Vite（Rolldown） | 8.3 |
+| 路由 | Vue Router | 4.5 |
+| 状态管理 | Pinia | 3.0 |
+| UI | Element Plus | 2.14 |
+| HTTP | Axios | 1.21 |
+| 可视化 | ECharts | 5.6 |
+| 测试 | Vitest + @vue/test-utils + jsdom | 5.x |
+| 规范 | ESLint / Stylelint / Prettier | — |
+
+## 环境要求
+
+- Node.js **22+**（Docker 构建镜像使用 `node:22-alpine`）
+- npm（项目自带 `package-lock.json`，建议用 `npm ci`）
+- Docker + Docker Compose v2（仅容器部署时需要）
 
 ## 快速开始
 
 ```bash
-npm install      # 首次
-npm run dev      # 启动开发服务器，默认 http://localhost:5173
+# 1. 安装依赖
+npm ci
+
+# 2. 复制环境变量模板并填写本地配置
+cp .env.example .env.development.local
+
+# 3. 启动开发服务器（默认 http://localhost:5173）
+npm run dev
 ```
 
-> 端口被占用时 Vite 会自动换一个（比如 5183），**以终端输出的地址为准**。
-> dev server 只监听 localhost（IPv6 的 `::1`），所以要用 `http://localhost:端口` 访问；`http://127.0.0.1:端口` 可能连不上。
+如果 5173 端口被占用，Vite 会自动换一个端口（如 5183），以终端输出为准。建议通过 `http://localhost:<端口>` 访问。
 
-## 生产部署（Docker + Nginx）
+### 环境变量
+
+| 变量 | 用途 | 默认值 | 暴露到浏览器 |
+|---|---|---|---|
+| `VITE_APP_TITLE` | 浏览器标题与页面标题后缀 | `Insight Web` | 是 |
+| `VITE_API_BASE_URL` | 前端请求 API 的公共前缀 | `/api` | 是 |
+| `VITE_BASE` | 部署子路径（构建参数，如 `/insight/`） | `/` | 是 |
+| `INSIGHT_API_URL` | 开发服务器 `/api` 代理转发目标 | `http://127.0.0.1:8020` | 否 |
+| `INSIGHT_API_KEY` | 开发代理 / Nginx 注入的 `X-API-Key` 请求头 | 空 | 否 |
+
+> 只有 `VITE_` 前缀的变量会进入浏览器产物，**不要把任何密钥写进 VITE_ 变量**。本地密钥放在 `.env.development.local`（已被 `.gitignore` 忽略）。后端起服务时如果设置了 `INSIGHT_API_KEY` 而本地未配置，业务请求会返回 401。
+
+## 常用脚本
+
+| 命令 | 作用 |
+|---|---|
+| `npm run dev` | 启动 Vite 开发服务器（HMR） |
+| `npm run build` | 类型检查（vue-tsc）并构建生产产物到 `dist/` |
+| `npm run preview` | 本地预览生产构建 |
+| `npm run typecheck` | 只做 TypeScript / Vue 类型检查 |
+| `npm run lint` | ESLint 检查并自动修复 |
+| `npm run lint:style` | Stylelint 检查样式 |
+| `npm run format` / `npm run format:check` | Prettier 格式化 / 只检查 |
+| `npm run test` | Vitest 单元测试 |
+| `npm run test:watch` | Vitest 监听模式 |
+| `npm run test:coverage` | 带覆盖率门槛的测试（行/函数/语句 ≥80%，分支 ≥75%） |
+
+## 页面与路由
+
+| 路由 | 页面 | 说明 | 需要登录 |
+|---|---|---|---|
+| `/login` | 登录 | 用户名 / 密码登录 | 否 |
+| `/admin-login` | 管理员登录 | 管理员登录入口，复用登录组件 | 否 |
+| `/` | 首页 | 概览卡片、待办申报、Top 10 推荐 | 是 |
+| `/category` | 分类浏览 | 六大分类统计与分类文章 | 是 |
+| `/search` | 信息检索 | 关键词检索；`?category=` 无关键词时为该类全部文章浏览 | 是 |
+| `/article/:id` | 公告详情 | 标签、抽取字段、申报清单、正文 | 是 |
+| `/profile` | 个人中心 | 资料、收藏、历史、设置、修改密码 | 是 |
+| `/admin` | 管理控制台 | 统计看板、站点 / 账号管理、操作日志 | 仅管理员 |
+| `/403` | 无访问权限 | 已登录但无权限的落地页 | 否 |
+| 其他 | 404 | 兜底页 | 是 |
+
+未登录访问受保护页面会重定向到 `/login?redirect=<原地址>`。路由定义与全局守卫在 `src/router/index.ts`。
+
+## 项目结构
+
+```text
+insight-web/
+├── src/
+│   ├── api/           # 后端接口（Axios 统一封装：Token 注入、响应解包）
+│   ├── components/    # 公共组件（导航、分页、卡片、空态、评分等）
+│   ├── composables/   # 组合式函数（请求序号守卫、视口等）
+│   ├── constants/     # 分类 / 来源常量
+│   ├── router/        # 路由表与登录、角色守卫
+│   ├── stores/        # Pinia 状态（auth）
+│   ├── styles/        # 全局样式与设计 token
+│   ├── utils/         # 日期、格式化、输入法、存储等工具
+│   ├── views/         # 页面组件
+│   ├── App.vue
+│   └── main.ts
+├── tests/             # Vitest 单元测试
+├── deploy/nginx.conf.template  # Nginx 配置模板
+├── Dockerfile         # Vite 构建 + Nginx 生产镜像
+├── docker-compose.yml
+├── vite.config.ts
+└── vitest.config.ts
+```
+
+## 测试
+
+```bash
+npm run test            # 运行全部单元测试
+npm run test:coverage   # 带覆盖率门槛
+```
+
+测试框架为 Vitest + @vue/test-utils + jsdom，用例位于 `tests/`。
+
+## 构建与部署
+
+### 本地构建
+
+```bash
+npm run build
+npm run preview
+```
+
+### Docker + Nginx
 
 ```bash
 docker compose build web
 docker compose up -d web
 ```
 
-默认通过 `http://localhost`（80）跳转到 `https://localhost`（443），使用镜像内自签证书；浏览器需手动信任或使用 `curl -k`。生产环境把正式证书挂载到 `/etc/nginx/certs`（`fullchain.pem` / `privkey.pem`）并取消 `docker-compose.yml` 里的 volume 注释。
+- 默认 80 端口 301 跳转 443，并使用镜像内自签证书；生产环境请把证书挂载到 `/etc/nginx/certs`（`fullchain.pem` / `privkey.pem`）。
+- Nginx 已配置 Gzip、`/assets` 一年 immutable 缓存、SPA history 回退，以及 `/api/` 到 `news-insight:8020` 的反向代理。
+- 前端容器需加入后端的 Docker 网络（默认 `news-insight_default`，可通过 `INSIGHT_NETWORK` 覆盖）。
+- 部署到子路径时使用构建参数：`VITE_BASE=/insight/`、`VITE_API_BASE_URL=/insight/api`。
+- Nginx 反代的 `X-API-Key` 来自 `INSIGHT_API_KEY` 环境变量，不会打进前端产物。
 
-Nginx 负责 Gzip、`/assets` 一年 immutable 缓存、SPA history 回退，并把 `/api/` 反代到 `news-insight:8020`；后端 API Key 只通过 `INSIGHT_API_KEY` 环境变量注入，不打进前端产物。前端容器需要加入 `news-insight` 的 Docker 网络（默认 `news-insight_default`，可用 `INSIGHT_NETWORK` 覆盖）。
-
-## 常用命令
-
-| 命令 | 作用 |
-|---|---|
-| `npm run dev` | 启动开发服务器（HMR 热更新） |
-| `npm run build` | 类型检查 + 生产构建 |
-| `npm run preview` | 本地预览构建产物 |
-| `npm run typecheck` | 只做类型检查，不产出 |
-| `npm run lint` | ESLint 检查并自动修复 |
-| `npm run lint:style` | Stylelint 检查 `src/**/*.{css,vue}` |
-| `npm run format` | Prettier 格式化 |
-| `npm test` | Vitest 单元测试（组件 + 工具 + store + http） |
-| `npm run test:coverage` | 带覆盖率门槛的单元测试（行/函数/语句 ≥80%，分支 ≥75%） |
-
-## 测试与门禁
-
-- 测试框架：Vitest + @vue/test-utils + jsdom，用例在 `tests/`，共 22 个 spec、231 条用例；
-- 覆盖范围：`src/components`（七个公共组件的 Props/Events 与导航交互）、`src/stores/auth`、`src/utils`、`src/api/http.ts`；当前实测 87.8% 语句 / 81.6% 分支；
-- 提交前建议依次跑：`npm run typecheck` → `npm run lint` → `npm run lint:style` → `npm test` → `npm run build`；
-- Git 钩子：husky `pre-commit` 跑 lint-staged（ESLint + Prettier），`commit-msg` 用 commitlint 校验 Conventional Commits；
-- 环境变量：`.env.development.local` 由开发者本地创建（`*.local` 已忽略，不入库）；`.env.production` / `.env.test` 只含接口地址，不含密钥。
-
-## 技术栈
-
-| 组件 | 版本 | 说明 |
-|---|---|---|
-| Node.js | 22（生产镜像）/ 26.13.1（本机验证） | 运行时 |
-| Vue | 3.5.45 | 框架 |
-| TypeScript | 6.0.3 | 类型系统 |
-| Vite | 8.3.8 | 构建工具（底层 Rolldown） |
-| Vue Router | 4.x | 路由（懒加载 + 守卫） |
-| Pinia | 3.x | 状态管理（setup 语法） |
-| Element Plus | 2.14.8 | UI 组件库（按需引入） |
-| Axios | 1.21.1 | HTTP 客户端（统一响应解包） |
-| vue-tsc | 3.3.14 | .vue 文件的类型检查 |
-| ESLint + Prettier | - | 代码规范 |
-
-## 页面
-
-| 路由 | 页面 | 内容 | 是否需要登录 |
-|---|---|---|---|
-| `/login` | 登录 | 用户名 / 密码表单 | 否（公开） |
-| `/` | 首页 | 仅一句「欢迎进入智能申报信息检索平台」 | 是 |
-| `/category` | 分类浏览 | 6 个大类（篇数 / 占比 / 平均置信度），展开看该类最新文章，可一键进入该类检索 | 是 |
-| `/search` | 信息检索 | 标题「智能信息检索」+ 搜索框 + 热门词 + 结果列表（**真实调用后端 `/v1/search`**，20 条/页，显示来源）；带 `?category=` 且没有关键词时切换成「该类全部文章」浏览模式（走 `/v1/articles` 分页） | 是 |
-| `/article/:id` | 文章详情 | 标题、来源、分类、原文链接、抽取字段、申报清单、标签、正文 | 是 |
-| 其他 | 404 | 兜底页，显示当前访问的路径 | 是 |
-
-**未登录访问任何页面都会被重定向到 `/login`**，登录后回到原来想去的地址。
-
-搜索页对接 `news-insight` 后端的 `GET /v1/search`，响应按 **6 个大类**分组（5 个业务大类 + `other` 兜底）、类内已排好序。
-前端把 `groups[].items[]` 按后端给的类顺序展平成一维列表，再按 **20 条/页** 分页。
-
-URL 上的 `q` 与 `category` 是这套页面的唯一真相来源：
-
-- `?q=关键词` —— 自动检索，且检索成功后会把关键词写回 URL，刷新和分享链接都能复现结果。
-- `?category=大类id` —— 只在该大类里检索；**没有 `q` 时切换成浏览模式**，用 `GET /v1/articles?category=` 分页列出该类的全部文章（`total` 是真实总数）。分类页的「浏览该类全部文章 →」就是跳到这里。
-- 在页内改 URL（取消筛选、点导航「信息检索」）会触发重新加载，筛选标签和结果不会错位。
-
-搜索结果里的每条包含 `article_id` / `source` / `url` / `title` / `published_at` / `tags` / `relevance.score`。
-`source` 通过 `src/constants/sources.ts` 映射成中文来源名（未知来源原样显示）；**单击结果**跳转 `/article/:id` 查看详情。
-
-> 三个容易踩的契约细节：
-> - `item.tags` 是**对象数组**，不是字符串数组；要标签名用 `tags.map((t) => t.tag)`。
->   **但两个端点的字段不同**：`/v1/search` 是 `SearchTag {tag, confidence, evidence, engine}`，`/v1/articles` 列表是 `ListTag {tag, confidence, engine}`（没有 `evidence`，列表不返回原文依据）。类型分开声明，别混用。
-> - `groups[].count` 是**该类在候选库里的命中总数**，不是 `items.length`（items 被 `per_category` 截断）。页面展示条数用 `items` 的长度。
-> - `/v1/articles` 的 `meta {total, limit, offset}` 是**必有**的，前端不做可选兜底，以免后端契约漂移时静默退化成「只有一页」。
-
-分类浏览页数据来自：
-
-- `GET /v1/categories` —— 6 个大类的名称、说明、类内标签白名单与 `article_count`
-- `GET /v1/categories/stats` —— 每类篇数与平均置信度
-- `GET /v1/articles?category=xxx&limit=10` —— 展开某类时拉该类最新文章
-
-点上方的「在该类中检索」按钮会跳到 `/search?category=xxx`，搜索页读取该参数后只在该大类里检索，页头有「取消筛选」。
-展开面板底部的「浏览该类全部文章 →」同样跳 `/search?category=xxx`，但不带关键词，搜索页会进入浏览模式，分页列出该类全部文章（不会落到空页）。
-
-详情页数据来自：
-
-- `GET /v1/articles/{id}` —— 标签（含置信度、原文依据）+ 按 schema 分组的抽取字段（`value` / `raw_text` / `confidence` / `verified`）
-- `GET /v1/articles/{id}/checklist` —— 申报准备清单；后端返回 404（`checklist_not_found`）时页面自动隐藏该区块
-
-## 登录
-
-登录走真实后端 `POST /v1/auth/login`，成功后返回 Bearer Token；Token 与用户资料保存在
-`localStorage`（`insight-web.auth.token` / `insight-web.auth.user`），刷新页面不会掉登录。
-右上角显示当前账户名，点「退出」调用 `POST /v1/auth/logout` 并清除本地会话。
-
-管理员账号在首次启动时由后端读取 `.env` 的 `INSIGHT_ADMIN_USERNAME` /
-`INSIGHT_ADMIN_PASSWORD` 创建（参考 `.env.example`，不要把真实密码提交到仓库）。
-测试/验收账号由管理员登录「管理控制台 → 账号管理」创建或重置，仓库不再内置
-`test / 123456` 这类演示账号。
-
-连续 5 次登录失败后账号锁定 15 分钟；修改密码使用 `POST /v1/auth/password`，请求体字段为
-`current_password` / `new_password`，新密码要求大小写字母、数字、特殊字符且至少 8 位。
-
-## 目录结构
-
-```
-insight-web/
-├── public/
-│   └── favicon.svg
-├── src/
-│   ├── api/
-│   │   ├── http.ts           # Axios 封装：Token 注入、{code,msg,data} 解包、超时与重试
-│   │   ├── category.ts       # 分类词表与统计（/v1/categories、/v1/categories/stats）
-│   │   ├── articles.ts       # 文章列表（/v1/articles，支持按大类/标签过滤）
-│   │   ├── search.ts         # 检索（/v1/search）
-│   │   ├── article.ts        # 详情与申报清单
-│   │   └── fish.ts           # 骨架自带的示例接口（不是本项目业务，可删）
-│   ├── components/
-│   │   ├── AppNav.vue        # 顶部导航（三个分页 + 当前账户）
-│   │   └── BaseButton.vue    # 通用按钮（props/emits 示例）
-│   ├── constants/
-│   │   ├── categories.ts     # 一级分类 id ↔ 中文名
-│   │   └── sources.ts        # 新闻来源 id ↔ 中文名
-│   ├── composables/
-│   │   ├── useAsync.ts       # 异步三态封装（data/loading/error）
-│   │   ├── useLatestRequest.ts # 请求序号守卫（只接受最后一次请求的结果）
-│   │   └── useWindowSize.ts  # 窗口尺寸监听
-│   ├── router/
-│   │   └── index.ts          # 路由表 + 登录守卫 + 404 兜底
-│   ├── stores/
-│   │   └── auth.ts           # 登录状态（本地测试账号）
-│   ├── styles/
-│   │   └── main.css          # 全局样式 + CSS 变量 + 暗色适配
-│   ├── views/
-│   │   ├── LoginView.vue     # 登录页
-│   │   ├── HomeView.vue      # 首页（欢迎语）
-│   │   ├── CategoryView.vue  # 分类浏览（接 /v1/categories 与 /v1/articles）
-│   │   ├── SearchView.vue    # 信息检索（?q= 检索、?category= 类过滤或整类浏览）
-│   │   ├── ArticleView.vue   # 文章详情（/article/:id）
-│   │   └── NotFoundView.vue  # 404
-│   ├── App.vue               # 根组件 + 路由过渡（登录页隐藏导航）
-│   └── main.ts               # 应用入口
-├── .env                      # 公共环境变量
-├── .env.development          # 开发环境变量
-├── env.d.ts                  # 环境变量 + .vue 模块类型声明
-├── vite.config.ts            # Vite 配置（别名/代理/分包）
-├── tsconfig.json             # TS 配置（严格模式）
-├── eslint.config.js          # ESLint 扁平配置
-└── .prettierrc.json          # Prettier 配置
-```
-
-## 关键设计说明
-
-### 路径别名 `@`
-
-`@/` 指向 `src/`，三处都要配（本骨架已配好）：
-
-- `tsconfig.json` → `paths`（注意：TS 6 起 `baseUrl` 已废弃，`paths` 直接相对 tsconfig 解析）
-- `vite.config.ts` → `resolve.alias`
-- `.vscode/settings.json` → 编辑器提示
-
-### 路由懒加载
-
-```ts
-component: () => import('@/views/HomeView.vue')
-```
-
-每个页面单独打包成一个 chunk，首屏只加载当前页。构建产物里能看到 `HomeView-xxx.js`、`AboutView-xxx.js` 就是它。
-
-### 状态管理用 setup 语法
-
-```ts
-export const useAuthStore = defineStore('auth', () => {
-  const username = ref<string>(readStoredUsername())
-  const isLoggedIn = computed(() => username.value !== '')
-  return { username, isLoggedIn, login, logout }
-})
-```
-
-比 Options 写法对 TS 推导更友好，也不用写 `this`。
-
-> ⚠️ 组件里解构 store 要用 `storeToRefs()`，直接解构会丢响应性。
-
-### 登录守卫
-
-守卫写在 `router.beforeEach` 里，靠路由 `meta` 区分公开页：
-
-```ts
-// router/index.ts
-{
-  path: '/login',
-  meta: { title: '登录', public: true, hideNav: true },
-}
-```
-
-- `public: true` —— 唯一允许未登录访问的页面
-- `hideNav: true` —— 登录页不渲染顶部导航（`App.vue` 里判断）
-
-守卫逻辑：未登录 + 目标非公开 → 跳登录并带上 `?redirect=原地址`；已登录还想进登录页 → 直接送首页。
-
-### 环境变量
-
-只有 `VITE_` 前缀的变量才会注入到客户端，且**会被打进产物**——别放密钥。
-
-```ts
-import.meta.env.VITE_APP_TITLE   // 有类型提示（见 env.d.ts）
-```
-
-### 后端联调（已接好）
-
-后端的 `app/main.py` **没有 CORS 中间件**，浏览器不能直连 8020，所以统一走 Vite 代理：
-
-```
-浏览器 → /api/v1/search → Vite 开发服务器 → http://127.0.0.1:8020/v1/search
-```
-
-在项目根目录建 **`.env.development.local`**（`.gitignore` 已忽略 `*.local`，密钥不会进仓库）。
-**不要改 `.env.development`**：它被 git 跟踪，写进去的 `INSIGHT_API_KEY` 会随提交进仓库。
-
-```bash
-# 前端请求前缀，保持 /api 即可
-VITE_API_BASE_URL=/api
-
-# ↓ 服务端变量，不带 VITE_ 前缀，不会打进前端产物
-INSIGHT_API_URL=http://127.0.0.1:8020
-INSIGHT_API_KEY=你的后端密钥
-```
-
-| 变量 | 作用 | 是否暴露给浏览器 |
-|---|---|---|
-| `VITE_API_BASE_URL` | 前端请求前缀，默认 `/api` | 是（会打进产物） |
-| `INSIGHT_API_URL` | Vite 代理转发目标 | 否 |
-| `INSIGHT_API_KEY` | 代理自动加的 `X-API-Key` 头 | 否 |
-
-> 后端没配 `INSIGHT_API_KEY` 时，`INSIGHT_API_KEY` 留空即可。
-> 后端**配了** key 而这里留空时，所有业务请求都会返回 401，页面提示里会直接说明要补这个变量。
-> **生产环境没有 Vite 代理**，需要 Nginx 反代 `/api` 到后端，或同域部署，否则仍会跨域。
-
-> ⚠️ **不要用 `npm run dev -- --host` 把开发服务器暴露到局域网**。
-> 代理会**无条件**给所有 `/api` 请求加上 `X-API-Key`，任何能连上这个端口的人就等于拿到后端全权：可以调 `POST /v1/analyze` 消耗 LLM 配额、`POST /v1/jobs` 触发抓取。
-> 需要多人访问时，请让后端单独签发只读 key，而不是共享这一个。
-
-## VSCode 使用
-
-打开项目后 VSCode 会提示安装推荐插件，**务必装 `Vue.volar`**（Vue 官方语言服务）。
-
-| 操作 | 快捷键 |
-|---|---|
-| 编译 | `Ctrl + Shift + B` |
-| 调试 | `F5` |
-| 命令面板 | `Ctrl + Shift + P` → 输入 `Restart TS Server`（类型提示异常时用） |
-
-## 部署
-
-```bash
-npm run build     # 产物在 dist/
-```
-
-**SPA 必须配 history fallback**，否则刷新子路由 404：
+SPA 部署必须配置 history fallback，否则刷新子路由会 404：
 
 ```nginx
 location / {
@@ -282,10 +174,18 @@ location / {
 }
 ```
 
-## 踩过的坑
+## 贡献指南
 
-1. **TS 6 废弃了 `baseUrl`** → 报 `TS5101`，删掉 `baseUrl`，`paths` 写成 `["./src/*"]`
-2. **Vite 8 底层是 Rolldown** → `manualChunks` 只接受函数，不能传对象
-3. **`vue-tsc` 必须和 `typescript` 版本匹配** → TS 7 是 Go 原生编译器，不带 `tsserver.js`，编辑器会失去智能提示，本骨架锁 `~6.0.3`
-4. **ESLint 报 `MouseEvent is not defined`** → 需要手动在 `languageOptions.globals` 里声明浏览器全局对象
-5. **排版类规则交给 Prettier** → 否则 ESLint 的 `vue/max-attributes-per-line` 会刷屏
+- 提交前依次运行：`npm run typecheck` → `npm run lint` → `npm run lint:style` → `npm test` → `npm run build`。
+- 提交信息使用 Conventional Commits，commitlint 与 husky 钩子会校验；pre-commit 的 lint-staged 会自动跑 ESLint / Prettier / Stylelint。
+- 从 `main` 拉分支：`feat/xxx`、`fix/xxx`、`docs/xxx`，通过 PR 合并。
+- 只有 `VITE_` 前缀的环境变量会被打进浏览器产物，严禁把密钥写进去；不要用 `npm run dev -- --host` 暴露开发服务器（开发代理会注入后端 API Key）。
+
+## 相关项目
+
+- 后端分析服务：[Logic769/news-insight](https://github.com/Logic769/news-insight)
+- 上游新闻爬虫：[Logic769/news-crawler](https://github.com/Logic769/news-crawler)
+
+## 许可证
+
+本仓库暂未声明开源许可证。

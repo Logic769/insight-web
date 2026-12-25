@@ -20,7 +20,7 @@ const routes: RouteRecordRaw[] = [
     meta: { title: '登录', public: true, hideNav: true },
   },
   {
-    // 登录页右下角的「管理员登录」小入口，复用同一个登录组件
+    // 登录页的「管理员登录」入口，复用同一个登录组件
     path: '/admin-login',
     name: 'admin-login',
     component: () => import('@/views/LoginView.vue'),

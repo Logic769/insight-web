@@ -264,4 +264,48 @@ describe('LoginView', () => {
     expect(router.currentRoute.value.name).toBe('admin-login')
     expect(wrapper.find('.login__submit').text()).not.toContain('登录中')
   })
+
+  it('提交中切换入口不再复位提交态，旧请求在途时不能发起第二次登录', async () => {
+    let resolveLogin: (value: unknown) => void = () => {}
+    loginMock.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveLogin = resolve
+        }),
+    )
+    const { wrapper, router } = await mountLogin('/login')
+    const inputs = wrapper.findAll('input')
+    await inputs[0]!.setValue('alice')
+    await inputs[1]!.setValue('secret123')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    await flushPromises()
+
+    await router.push('/admin-login')
+    await flushPromises()
+    expect(wrapper.find('.login__submit').text()).toContain('登录中')
+
+    const adminInputs = wrapper.findAll('input')
+    await adminInputs[0]!.setValue('admin')
+    await adminInputs[1]!.setValue('secret123')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(loginMock).toHaveBeenCalledTimes(1)
+
+    resolveLogin({ token: 'tok-1', expires_at: '', user: REGULAR_USER })
+    await flushPromises()
+    await flushPromises()
+  })
+
+  it('validate 未返回时同步二次提交只发一次登录请求', async () => {
+    loginMock.mockImplementation(() => new Promise(() => {}))
+    const { wrapper } = await mountLogin('/login')
+    const inputs = wrapper.findAll('input')
+    await inputs[0]!.setValue('alice')
+    await inputs[1]!.setValue('secret123')
+    void wrapper.find('form').trigger('submit')
+    void wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(loginMock).toHaveBeenCalledTimes(1)
+  })
 })

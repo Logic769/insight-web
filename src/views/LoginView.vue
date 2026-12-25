@@ -109,15 +109,19 @@ async function handleSubmit(): Promise<void> {
     formError.value = `账号已临时锁定，请 ${lockMinutes.value} 分钟后再试`
     return
   }
+  // 提交态必须在 await 之前置位：validate() 是异步的，同步连点两次会绕过只读守卫
+  submitting.value = true
   const valid = await formRef.value?.validate().catch(() => false)
-  if (!valid) return
+  if (!valid) {
+    submitting.value = false
+    return
+  }
 
   // 提交前记下入口与回跳目标：响应回来仍应按发起时的入口判断，不能误判角色或跳错页面
   const adminEntry = isAdminEntry.value
   const redirectQuery = route.query.redirect
   const seq = ++requestSeq
 
-  submitting.value = true
   try {
     const result = await auth.login(form.username, form.password)
     // 切换入口后到达的响应已过期：成功则清掉刚写入的会话，避免半截登录态
@@ -161,15 +165,15 @@ async function handleSubmit(): Promise<void> {
         error instanceof Error ? `网络异常：${error.message}` : '网络异常，请检查网络后重试'
     }
   } finally {
-    if (seq === requestSeq) submitting.value = false
+    submitting.value = false
   }
 }
 
 // 切换普通/管理员入口时作废在途请求并重置表单、校验状态与错误提示；
-// 提交中入口切换在界面上被禁用，这里兜底浏览器前进/后退等程序化跳转
+// 提交中入口切换在界面上被禁用，这里兜底浏览器前进/后退等程序化跳转。
+// 不在这里复位 submitting：旧请求仍可能在途，若此时允许再次提交，旧的成功响应会清掉新登录的会话
 watch(isAdminEntry, () => {
   requestSeq += 1
-  submitting.value = false
   form.username = ''
   form.password = ''
   formError.value = ''
@@ -217,6 +221,7 @@ onBeforeUnmount(stopTimer)
         class="login__form"
         :model="form"
         :rules="rules"
+        :validate-on-rule-change="false"
         label-position="top"
         size="large"
         @submit.prevent="handleSubmit"
@@ -281,6 +286,7 @@ onBeforeUnmount(stopTimer)
         <span
           v-if="submitting"
           class="login__admin-entry login__admin-entry--disabled"
+          role="link"
           aria-disabled="true"
         >
           <el-icon v-if="isAdminEntry" class="login__entry-icon" aria-hidden="true">

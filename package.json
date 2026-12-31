@@ -72,5 +72,10 @@
     "*.{json,md}": [
       "prettier --write"
     ]
+  },
+  "overrides": {
+    "htmlparser2": {
+      "domutils": "4.1.2"
+    }
   }
 }

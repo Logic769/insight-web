@@ -62,9 +62,23 @@ describe('getChecklist', () => {
     await expect(getChecklist('abc123')).resolves.toEqual(checklist)
   })
 
-  it('404 视为「尚未生成清单」，返回 null 而不是抛错', async () => {
-    vi.spyOn(http, 'get').mockRejectedValue(new HttpError(404, '清单不存在'))
+  it('40402 checklist_not_found 视为「尚未生成清单」，返回 null 而不是抛错', async () => {
+    vi.spyOn(http, 'get').mockRejectedValue(
+      new HttpError(404, '清单不存在', { code: 40402, machineCode: 'checklist_not_found' }),
+    )
     await expect(getChecklist('abc123')).resolves.toBeNull()
+  })
+
+  it('40401 文章不存在不能被吞成空清单，必须继续抛错', async () => {
+    vi.spyOn(http, 'get').mockRejectedValue(
+      new HttpError(404, '文章不存在', { code: 40401, machineCode: 'article_not_found' }),
+    )
+    await expect(getChecklist('missing')).rejects.toThrow('文章不存在')
+  })
+
+  it('无业务码的裸 404 也不能被当成没有清单', async () => {
+    vi.spyOn(http, 'get').mockRejectedValue(new HttpError(404, '接口或数据不存在'))
+    await expect(getChecklist('abc123')).rejects.toThrow('接口或数据不存在')
   })
 
   it('其它错误照旧抛出，不能被当成没有清单', async () => {

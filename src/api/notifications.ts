@@ -34,11 +34,15 @@ export interface NotificationPage {
 }
 
 /** 轮询接口：失败不重试，避免后端不可用时每 60 秒叠三次退避请求。 */
-export async function listNotifications(limit = 10): Promise<NotificationPage> {
+export async function listNotifications(
+  limit = 10,
+  options: { signal?: AbortSignal } = {},
+): Promise<NotificationPage> {
   const res = await http.get<NotificationResponse>('/v1/notifications', {
     params: { limit },
     retries: 0,
     trackLoading: false,
+    ...(options.signal ? { signal: options.signal } : {}),
   })
   return { items: res.data, total: res.meta.total, unread: res.meta.unread }
 }

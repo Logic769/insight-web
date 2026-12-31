@@ -1,3 +1,4 @@
+/* eslint-disable vue/one-component-per-file */
 import { mount } from '@vue/test-utils'
 import { defineComponent, h } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -15,7 +16,10 @@ function mountProbe(matches: boolean) {
     removeListener: vi.fn(),
     dispatchEvent: vi.fn(),
   }
-  vi.stubGlobal('matchMedia', vi.fn(() => media))
+  vi.stubGlobal(
+    'matchMedia',
+    vi.fn(() => media),
+  )
   const Probe = defineComponent({
     setup() {
       const { isNarrow } = useNarrowViewport()
@@ -60,5 +64,74 @@ describe('useNarrowViewport', () => {
     const listener = probe.media.addEventListener.mock.calls[0]?.[1] as () => void
     probe.wrapper.unmount()
     expect(probe.media.removeEventListener).toHaveBeenCalledWith('change', listener)
+  })
+
+  it('matchMedia 不可用时回退 innerWidth，并监听/移除 resize', async () => {
+    vi.stubGlobal('matchMedia', undefined)
+    const originalWidth = window.innerWidth
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 600 })
+    const addSpy = vi.spyOn(window, 'addEventListener')
+    const removeSpy = vi.spyOn(window, 'removeEventListener')
+    const Probe = defineComponent({
+      setup() {
+        const { isNarrow } = useNarrowViewport()
+        return { isNarrow }
+      },
+      render() {
+        return h('span', this.isNarrow ? 'narrow' : 'wide')
+      },
+    })
+    const wrapper = mount(Probe)
+    expect(wrapper.text()).toBe('narrow')
+    expect(addSpy).toHaveBeenCalledWith('resize', expect.any(Function))
+    const handler = addSpy.mock.calls.find((call) => call[0] === 'resize')?.[1] as () => void
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1200 })
+    handler()
+    await wrapper.vm.$nextTick()
+    expect(wrapper.text()).toBe('wide')
+    wrapper.unmount()
+    expect(removeSpy).toHaveBeenCalledWith('resize', handler)
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      writable: true,
+      value: originalWidth,
+    })
+    addSpy.mockRestore()
+    removeSpy.mockRestore()
+  })
+
+  it('旧浏览器只有 addListener/removeListener 时走兼容分支', async () => {
+    const listeners: Array<() => void> = []
+    const media = {
+      matches: false,
+      media: '(max-width: 768px)',
+      onchange: null,
+      addEventListener: undefined,
+      removeEventListener: undefined,
+      addListener: vi.fn((listener: () => void) => listeners.push(listener)),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn(() => media),
+    )
+    const Probe = defineComponent({
+      setup() {
+        const { isNarrow } = useNarrowViewport()
+        return { isNarrow }
+      },
+      render() {
+        return h('span', this.isNarrow ? 'narrow' : 'wide')
+      },
+    })
+    const wrapper = mount(Probe)
+    expect(media.addListener).toHaveBeenCalledTimes(1)
+    media.matches = true
+    listeners[0]?.()
+    await wrapper.vm.$nextTick()
+    expect(wrapper.text()).toBe('narrow')
+    wrapper.unmount()
+    expect(media.removeListener).toHaveBeenCalledTimes(1)
   })
 })

@@ -63,18 +63,26 @@ const unreadCount = ref(0)
 let bellTimer: ReturnType<typeof setInterval> | null = null
 /** 通知请求序号：全部已读/单条已读会推进版本，迟到的轮询响应不得把已读状态冲回去 */
 let notificationRequestId = 0
+/** 通知请求中止器：切账号/隐藏/卸载时取消在途请求 */
+let notificationController: AbortController | null = null
 
 async function loadNotifications(silent = false): Promise<void> {
   const requestId = ++notificationRequestId
+  notificationController?.abort()
+  const controller = new AbortController()
+  notificationController = controller
   if (!silent) bellLoading.value = true
   try {
-    const page = await listNotifications(10)
+    const page = await listNotifications(10, { signal: controller.signal })
     if (requestId !== notificationRequestId) return
     notifications.value = page.items
     unreadCount.value = page.unread
-  } catch {
+  } catch (error) {
+    if (controller.signal.aborted) return
+    void error
     // 铃铛是辅助信息：后端短暂不可用时不打扰用户，保留上一次成功的数据
   } finally {
+    if (notificationController === controller) notificationController = null
     if (requestId === notificationRequestId && !silent) bellLoading.value = false
   }
 }
@@ -99,7 +107,14 @@ function onDocumentKeydown(event: KeyboardEvent): void {
 }
 
 function onVisibilityChange(): void {
-  if (document.visibilityState === 'visible') void loadNotifications(true)
+  if (document.visibilityState === 'visible') {
+    void loadNotifications(true)
+  } else {
+    notificationRequestId += 1
+    notificationController?.abort()
+    notificationController = null
+    bellLoading.value = false
+  }
 }
 
 onMounted(() => {
@@ -119,6 +134,8 @@ watch(
   (nextUserId, previousUserId) => {
     if (nextUserId === previousUserId) return
     notificationRequestId += 1
+    notificationController?.abort()
+    notificationController = null
     bellLoading.value = false
     bellOpen.value = false
     notifications.value = []
@@ -132,6 +149,8 @@ async function openNotification(item: NotificationItem): Promise<void> {
   if (!item.read) {
     // 乐观更新并作废在途轮询，不等待标记接口返回就跳转，避免网络慢时点击无响应
     notificationRequestId += 1
+    notificationController?.abort()
+    notificationController = null
     bellLoading.value = false
     item.read = true
     unreadCount.value = Math.max(0, unreadCount.value - 1)
@@ -146,6 +165,8 @@ async function readAllNotifications(): Promise<void> {
   try {
     await markAllNotificationsRead()
     notificationRequestId += 1
+    notificationController?.abort()
+    notificationController = null
     bellLoading.value = false
     notifications.value = notifications.value.map((item) => ({ ...item, read: true }))
     unreadCount.value = 0
@@ -240,6 +261,9 @@ function onGlobalEnter(event: Event | KeyboardEvent): void {
 const foldIcon = computed(() => (collapsed.value ? Expand : Fold))
 
 onBeforeUnmount(() => {
+  notificationRequestId += 1
+  notificationController?.abort()
+  notificationController = null
   if (bellTimer !== null) clearInterval(bellTimer)
   bellTimer = null
   document.removeEventListener('mousedown', onDocumentPointerDown)
@@ -287,7 +311,7 @@ onBeforeUnmount(() => {
         class="side__toggle"
         text
         :aria-expanded="!collapsed"
-        :aria-label="collapsed ? '展开侧边栏' : '折叠侧边栏'"
+        :aria-label="collapsed ? '展开侧边栏' : '收起侧边栏'"
         @click="collapsed = !collapsed"
       >
         <el-icon><component :is="foldIcon" /></el-icon>

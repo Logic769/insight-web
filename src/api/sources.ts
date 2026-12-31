@@ -1,4 +1,5 @@
 import { http } from './http'
+import { createSharedRequest } from './sharedRequest'
 
 /**
  * 新闻来源（站点）统计。
@@ -30,9 +31,15 @@ interface SourcesResponse {
 }
 
 let cache: SourceStat[] | null = null
-let inflight: Promise<SourceStat[]> | null = null
-/** 请求代次：force=true 发起的新请求会推进代次，旧响应不能再写缓存 */
+/** 请求代次：force=true 发起的新请求推进代次，旧响应不能覆盖新缓存 */
 let generation = 0
+/**
+ * 共享在飞请求：底层 fetch 不绑定任何单一调用者的 signal（M-1 修复）。
+ * 每个调用者的 signal 只作用于自己的等待；只有全部调用者都取消时才中止底层请求。
+ */
+const shared = createSharedRequest<SourceStat[]>((signal) =>
+  http.get<SourcesResponse>('/v1/sources', { signal }).then((res) => res.data ?? []),
+)
 
 /**
  * 来源列表。
@@ -41,29 +48,25 @@ let generation = 0
  * `force` 而不是永不失效的模块级缓存；并发的多个调用共用同一个在飞请求，
  * 避免同一屏里发两次。
  */
-export async function listSources(force = false): Promise<SourceStat[]> {
+export async function listSources(
+  force = false,
+  options: { signal?: AbortSignal } = {},
+): Promise<SourceStat[]> {
   if (!force && cache) return cache
-  if (!force && inflight) return inflight
-  const current = ++generation
-  if (force) cache = null
-  const pending = http
-    .get<SourcesResponse>('/v1/sources')
-    .then((res) => {
-      const list = res.data ?? []
-      // 只有最新一代请求能写缓存：旧请求迟到时不能覆盖新数据
-      if (current === generation) cache = list
-      return list
-    })
-    .finally(() => {
-      if (current === generation) inflight = null
-    })
-  inflight = pending
-  return pending
+  if (force) {
+    cache = null
+    generation += 1
+  }
+  const current = generation
+  const list = await shared.run({ signal: options.signal, fresh: force })
+  // 只有最新一代请求能写缓存：旧请求迟到时不能覆盖新数据
+  if (current === generation) cache = list
+  return list
 }
 
 /** 供测试与「刷新数据」使用：清掉模块级缓存 */
 export function resetSourceCache(): void {
   generation += 1
   cache = null
-  inflight = null
+  shared.detach()
 }

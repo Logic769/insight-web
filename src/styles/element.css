@@ -17,6 +17,7 @@
   --el-color-danger: var(--color-error);
   --el-color-error: var(--color-error);
   --el-color-danger-light-9: var(--color-error-bg);
+  --el-color-info: var(--color-text-muted);
   --el-text-color-primary: var(--color-text);
   --el-text-color-regular: var(--color-text-secondary);
   --el-text-color-secondary: var(--color-text-muted);
@@ -35,4 +36,11 @@
   --el-font-size-small: var(--font-size-sm);
   --el-font-size-extra-small: var(--font-size-xs);
   --el-box-shadow-light: var(--shadow-card);
+}
+
+/* 主色链接按钮 hover 文本用深色主色，不用浅色 primary-light-5（在浅灰/白底上对比度不足） */
+.el-button--primary.is-link,
+.el-button--primary.is-text {
+  --el-button-hover-link-text-color: var(--color-primary-hover);
+  --el-button-active-color: var(--color-primary-active);
 }

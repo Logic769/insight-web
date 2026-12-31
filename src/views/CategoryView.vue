@@ -5,11 +5,11 @@
  * ── 后端缺口：前端不伪造，界面上显式标注 ──────────────────────────
  * 1. 「行业领域」：GET /v1/articles 支持 industry 单值过滤，候选来自 /v1/industries
  *    （受控词表 + 每行业文章计数）。一次只能选一个行业，再点一次取消。
- * 2. 「相关度评分」：GET /v1/articles 为每篇返回文章级语义相关度 relevance_score
- *    （0-1），卡片直接按绿≥80/黄≥60/红<60 展示；sort=relevance_score_* 按该分排序，
- *    不再拿 category_confidence 或画像分冒充。
+ * 2. 「价值评分」：GET /v1/articles 为每篇返回文章价值分 value_score（0-1）与服务端
+ *    档位 value_band，缺失回退 relevance_score；卡片直接按绿/黄/红展示「价值 N」；
+ *    sort=value_score_* 按该分排序，不再拿 category_confidence 或画像分冒充。
  * 3. 「关键要素摘要」：列表接口没有结构化 extractions，但有 relevance_reason（AI 摘要句），
- *    仅当文章相关度 ≥80 分时由卡片展示为「要素摘要」。
+ *    仅当服务端 value_band=high（缺失回退显示分 ≥80）时由卡片展示为「要素摘要」。
  * 4. 后端 category 只接受单值、也没有「多分类 OR」。四个 Tab 因此各自只能映射
  *    一个大类；人才申报 / 企业资质申报 / 其他 三个大类用二级「大类」chip 直达，
  *    否则它们在这页不可达，等于丢信息。
@@ -19,7 +19,7 @@
  * 东八区 0-8 点会被算成前一天。分页走后端 offset，排序映射到后端四个 sort 值，
  * 筛选状态写进 URL（router.push），刷新 / 分享 / 前进后退都能还原同一状态。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
 import AppPager from '@/components/AppPager.vue'
 import ArticleCard from '@/components/ArticleCard.vue'
@@ -29,10 +29,12 @@ import { listArticles, type ArticleListItem, type ArticleSort } from '@/api/arti
 import { listIndustries, type IndustryStat } from '@/api/industries'
 import { listSources, sourceFilterOf, type SourceStat } from '@/api/sources'
 import { useLatestRequest } from '@/composables/useLatestRequest'
+import { isCanceledError } from '@/api/http'
 import { CATEGORY_ORDER, categoryName } from '@/constants/categories'
 import { sourceName } from '@/constants/sources'
 import { isRangeInverted, isYmd, resolveRange, type TimeRange } from '@/utils/dateRange'
-import { highRelevanceSummary } from '@/utils/relevance'
+import { highValueSummary, resolveValueScore } from '@/utils/relevance'
+import { isMissingTotalScope, type TotalScope } from '@/utils/pagination'
 
 /** 一个 Tab 与后端大类的映射 */
 interface CategoryTab {
@@ -62,21 +64,21 @@ const TIME_RANGES: { value: TimeRange; label: string }[] = [
 ]
 
 /**
- * 排序：后端接受发布时间/文章相关度两向，前端不做二次排序。
- * relevance_score_* 使用文章级语义分，与卡片徽标严格同源。
+ * 排序：后端接受发布时间/文章价值分两向，前端不做二次排序。
+ * value_score_* 使用服务端价值分，与卡片徽标严格同源。
  */
 const SORT_OPTIONS: { value: ArticleSort; label: string; hint: string }[] = [
   { value: 'published_desc', label: '发布时间 ↓', hint: '最新发布在前' },
   { value: 'published_asc', label: '发布时间 ↑', hint: '最早发布在前' },
   {
-    value: 'relevance_score_desc',
-    label: '相关度 ↓',
-    hint: '按文章相关度评分从高到低',
+    value: 'value_score_desc',
+    label: '价值 ↓',
+    hint: '按文章价值评分从高到低',
   },
   {
-    value: 'relevance_score_asc',
-    label: '相关度 ↑',
-    hint: '按文章相关度评分从低到高',
+    value: 'value_score_asc',
+    label: '价值 ↑',
+    hint: '按文章价值评分从低到高',
   },
 ]
 
@@ -87,9 +89,14 @@ const PAGE_SIZE_OPTIONS: readonly number[] = [10, 20, 50]
 const route = useRoute()
 const router = useRouter()
 const latest = useLatestRequest()
+/** 筛选/排序/翻页切换或卸载时中止上一笔列表请求 */
+let requestController: AbortController | null = null
+let metaController: AbortController | null = null
 
 const items = ref<ArticleListItem[]>([])
 const total = ref(0)
+const totalScope = ref<TotalScope | undefined>(undefined)
+const hasMore = ref(false)
 /** 两个时间列都为空、无法判断是否落在区间内而被排除的行数 */
 const undatedExcluded = ref(0)
 const loading = ref(false)
@@ -129,7 +136,11 @@ const activeTabKey = computed(
   () => TABS.find((tab) => tab.category === selectedCategory.value)?.key ?? '',
 )
 
-const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
+const totalIsLowerBound = computed(() => totalScope.value !== 'exact')
+const baseTotalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
+const totalPages = computed(
+  () => baseTotalPages.value + (totalIsLowerBound.value && hasMore.value ? 1 : 0),
+)
 
 const skeletonRows = computed(() => Math.min(pageSize.value, 5))
 
@@ -172,7 +183,13 @@ const statusText = computed(() => {
     timeRange.value !== 'all' && undatedExcluded.value > 0
       ? '，另有 ' + undatedExcluded.value + ' 篇无发布时间未计入'
       : ''
-  return '共 ' + total.value + ' 条公告' + summary + undated
+  const totalText =
+    totalScope.value === 'exact'
+      ? '共 ' + total.value + ' 条公告'
+      : isMissingTotalScope(totalScope.value)
+        ? '至少 ' + total.value + ' 条公告（总数未确认）'
+        : '至少 ' + total.value + ' 条公告'
+  return totalText + summary + undated
 })
 
 const emptyTitle = computed(() => (hasFilters.value ? '没有符合条件的公告' : '暂无公告'))
@@ -201,13 +218,13 @@ const SORT_VALUES = new Set<ArticleSort>(SORT_OPTIONS.map((option) => option.val
 
 /**
  * 归一化 URL 里的排序值。
- * - 旧版 relevance_desc/relevance_asc（画像综合分）映射到文章级语义分排序；
+ * - 旧版 relevance_desc/relevance_score_desc 及其 asc 映射到价值分排序；
  * - 旧版 confidence_desc/confidence_asc 不再有对应 UI，退回默认发布时间排序，
- *   避免出现「列表按分类置信度排、卡片却显示文章相关度」的错位。
+ *   避免出现「列表按分类置信度排、卡片却显示文章价值分」的错位。
  */
 function normalizeArticleSort(value: unknown): ArticleSort {
-  if (value === 'relevance_desc') return 'relevance_score_desc'
-  if (value === 'relevance_asc') return 'relevance_score_asc'
+  if (value === 'relevance_desc' || value === 'relevance_score_desc') return 'value_score_desc'
+  if (value === 'relevance_asc' || value === 'relevance_score_asc') return 'value_score_asc'
   return typeof value === 'string' && SORT_VALUES.has(value as ArticleSort)
     ? (value as ArticleSort)
     : 'published_desc'
@@ -356,17 +373,23 @@ function syncUrl(mode: 'push' | 'replace' = 'push'): void {
 
 /** 拉数据。竞态守卫：连续点筛选时先发后到的响应必须丢弃 */
 async function run(): Promise<void> {
+  // 先中止上一笔在途请求：即使本次进入非法区间不发新请求，也不能让旧请求继续占用/回写
+  requestController?.abort()
+  requestController = null
+  const requestId = latest.next()
   if (rangeInvalid.value) {
     // 倒置区间后端会返回空集，用户会误以为是「真的没数据」；这里不发请求，交给状态行提示
-    latest.next()
     loading.value = false
     error.value = ''
     items.value = []
     total.value = 0
+    totalScope.value = undefined
+    hasMore.value = false
     undatedExcluded.value = 0
     return
   }
-  const requestId = latest.next()
+  const controller = new AbortController()
+  requestController = controller
   loading.value = true
   error.value = ''
   try {
@@ -381,14 +404,19 @@ async function run(): Promise<void> {
       sort: sort.value,
       limit: pageSize.value,
       offset: (page.value - 1) * pageSize.value,
+      signal: controller.signal,
     })
     if (!latest.isCurrent(requestId)) return
     items.value = result.items
     total.value = result.total
+    totalScope.value = result.totalScope
+    hasMore.value = result.hasMore === true
     undatedExcluded.value = result.undatedExcluded
     loadedOnce.value = true
     // 页码越界（手改 URL、或筛选后总数变少）：回到最后一页重取，别让界面停在「第 3 / 2 页」
-    const lastPage = Math.max(1, Math.ceil(result.total / pageSize.value))
+    const lastPage =
+      Math.max(1, Math.ceil(result.total / pageSize.value)) +
+      (result.totalScope !== 'exact' && result.hasMore ? 1 : 0)
     if (page.value > lastPage) {
       page.value = lastPage
       // 用 replace 而不是 push：这是自动纠正，不该在浏览器历史里多压一条，
@@ -398,6 +426,7 @@ async function run(): Promise<void> {
     }
   } catch (err) {
     if (!latest.isCurrent(requestId)) return
+    if (controller.signal.aborted || isCanceledError(err)) return
     error.value = err instanceof Error ? err.message : '加载公告失败'
   } finally {
     if (latest.isCurrent(requestId)) loading.value = false
@@ -508,7 +537,7 @@ function resetFilters(): void {
 }
 
 function changePage(next: number): void {
-  if (next === page.value) return
+  if (next === page.value || next < 1 || next > totalPages.value) return
   page.value = next
   apply()
 }
@@ -524,7 +553,9 @@ function changePageSize(size: number): void {
 /** 发布单位候选取自后端统计；失败只是少一组筛选项，不阻塞浏览 */
 async function loadSources(): Promise<void> {
   try {
-    sources.value = await listSources()
+    sources.value = await listSources(false, {
+      ...(metaController ? { signal: metaController.signal } : {}),
+    })
   } catch {
     sourcesError.value = '发布单位加载失败，其他筛选不受影响'
   }
@@ -533,7 +564,9 @@ async function loadSources(): Promise<void> {
 /** 行业候选取自受控词表；失败同样只少一组筛选项 */
 async function loadIndustries(): Promise<void> {
   try {
-    industries.value = await listIndustries()
+    industries.value = await listIndustries(false, {
+      ...(metaController ? { signal: metaController.signal } : {}),
+    })
   } catch {
     industriesError.value = '行业领域加载失败，其他筛选不受影响'
   }
@@ -542,9 +575,18 @@ async function loadIndustries(): Promise<void> {
 watch(() => route.fullPath, applyFromRoute)
 
 onMounted(() => {
+  metaController = new AbortController()
   void applyFromRoute()
   void loadSources()
   void loadIndustries()
+})
+
+onBeforeUnmount(() => {
+  requestController?.abort()
+  requestController = null
+  metaController?.abort()
+  metaController = null
+  latest.next()
 })
 </script>
 
@@ -757,7 +799,7 @@ onMounted(() => {
 
       <template v-else>
         <div class="results">
-          <!-- 相关度与排序均由后端按 relevance_score 打分，卡片徽标和排序键同源 -->
+          <!-- 价值分与档位由后端打分，卡片徽标和排序键同源；缺失回退 relevance_score -->
           <ArticleCard
             v-for="item in items"
             :key="item.article_id"
@@ -769,17 +811,20 @@ onMounted(() => {
             :category="item.category"
             :industry="item.industry"
             :industry-name="item.industry ? industryName(item.industry) : ''"
-            :score="item.relevance_score ?? null"
-            :summary="highRelevanceSummary(item.relevance_score, item.relevance_reason)"
+            :score="resolveValueScore(item)"
+            :value-band="item.value_band ?? null"
+            :summary="highValueSummary(item, item.relevance_reason)"
           />
         </div>
 
         <AppPager
           :page="page"
-          :total-pages="totalPages"
+          :total-pages="baseTotalPages"
           :page-size="pageSize"
           :page-size-options="PAGE_SIZE_OPTIONS"
           :total="total"
+          :total-scope="totalScope"
+          :has-more="hasMore"
           @update:page="changePage"
           @update:page-size="changePageSize"
         />

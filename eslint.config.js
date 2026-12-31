@@ -13,6 +13,8 @@ export default tseslint.config(
       'backups/**',
       'coverage/**',
       '.local/**',
+      // 共享契约 fixture 镜像（逐字节复制，含 verify.mjs；不在本地 lint 范围内）
+      'tests/fixtures/**',
     ],
   },
 
@@ -35,6 +37,24 @@ export default tseslint.config(
         ecmaVersion: 'latest',
         sourceType: 'module',
         extraFileExtensions: ['.vue'],
+      },
+    },
+  },
+
+  // 本地测量脚本（Node 端 + page.evaluate 浏览器回调）
+  {
+    files: ['scripts/**/*.mjs'],
+    languageOptions: {
+      globals: {
+        process: 'readonly',
+        console: 'readonly',
+        URL: 'readonly',
+        window: 'readonly',
+        location: 'readonly',
+        performance: 'readonly',
+        PerformanceObserver: 'readonly',
+        localStorage: 'readonly',
+        requestAnimationFrame: 'readonly',
       },
     },
   },

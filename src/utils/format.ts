@@ -108,7 +108,7 @@ export function formatRelativeTime(
 }
 
 /**
- * 相关度分数 0-1 -> 0-100 的整数。
+ * 分值（价值分/置信度）0-1 -> 0-100 的整数。
  * 规范要求 0-100 分且按绿≥80 / 黄≥60 / 红<60 分色。
  */
 export function scoreToPercent(score: number | null | undefined): number | null {

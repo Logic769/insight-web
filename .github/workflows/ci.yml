@@ -1,0 +1,39 @@
+name: Web CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Unit tests (Vitest)
+        run: npm run test
+      - name: Typecheck (vue-tsc)
+        run: npm run typecheck
+      - name: ESLint (read-only, no --fix)
+        run: npx --no-install eslint . --ext .ts,.vue
+      - name: Stylelint (read-only)
+        run: npm run lint:style
+      - name: Production build
+        run: npm run build

@@ -15,6 +15,7 @@ vi.mock('@/views/SearchView.vue', () => ({ default: Blank }))
 vi.mock('@/views/ArticleView.vue', () => ({ default: Blank }))
 vi.mock('@/views/ProfileView.vue', () => ({ default: Blank }))
 vi.mock('@/views/AdminView.vue', () => ({ default: Blank }))
+vi.mock('@/views/JobsView.vue', () => ({ default: Blank }))
 vi.mock('@/views/ForbiddenView.vue', () => ({ default: Blank }))
 vi.mock('@/views/NotFoundView.vue', () => ({ default: Blank }))
 
@@ -92,5 +93,54 @@ describe('router guard', () => {
     setActivePinia(createPinia())
     await router.push('/admin-login')
     expect(router.currentRoute.value.name).toBe('home')
+  })
+
+  it('管理员可访问作业状态页 /jobs，普通用户被送到 403', async () => {
+    signIn({ role: 'admin', is_admin: true })
+    setActivePinia(createPinia())
+    await router.push('/jobs')
+    expect(router.currentRoute.value.name).toBe('jobs')
+
+    localStorage.clear()
+    signIn({ role: 'user' })
+    setActivePinia(createPinia())
+    await router.push('/403')
+    await router.push('/jobs')
+    expect(router.currentRoute.value.name).toBe('forbidden')
+    expect(router.currentRoute.value.query.from).toBe('/jobs')
+  })
+
+  it('已登录访问 /login 直接回首页', async () => {
+    signIn({ role: 'user' })
+    setActivePinia(createPinia())
+    await router.push('/login')
+    expect(router.currentRoute.value.name).toBe('home')
+  })
+
+  it('临时密码账号访问个人中心改密页不会被循环重定向', async () => {
+    signIn({ must_change_password: true })
+    setActivePinia(createPinia())
+    await router.push('/profile?tab=password')
+    expect(router.currentRoute.value.name).toBe('profile')
+    expect(router.currentRoute.value.query.tab).toBe('password')
+  })
+
+  it('各业务路由懒加载成功并统一设置文档标题', async () => {
+    signIn({ role: 'admin', is_admin: true })
+    setActivePinia(createPinia())
+    for (const [path, name, title] of [
+      ['/', 'home', '首页'],
+      ['/category', 'category', '分类浏览'],
+      ['/search', 'search', '信息检索'],
+      ['/article/a1', 'article', '公告详情'],
+      ['/profile', 'profile', '个人中心'],
+      ['/jobs', 'jobs', '作业状态'],
+      ['/not-exist-page', 'not-found', '页面不存在'],
+      ['/403', 'forbidden', '无访问权限'],
+    ] as const) {
+      await router.push(path)
+      expect(router.currentRoute.value.name).toBe(name)
+      expect(document.title).toContain(title)
+    }
   })
 })

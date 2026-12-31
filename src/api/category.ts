@@ -23,13 +23,23 @@ interface ApiEnvelope<T> {
 }
 
 /** GET /v1/categories —— 词表里的 6 个大类，含每类文章数 */
-export async function listCategories(): Promise<CategoryDef[]> {
-  const res = await http.get<ApiEnvelope<CategoryDef[]>>('/v1/categories')
+export async function listCategories(
+  options: { signal?: AbortSignal } = {},
+): Promise<CategoryDef[]> {
+  const res = options.signal
+    ? await http.get<ApiEnvelope<CategoryDef[]>>('/v1/categories', { signal: options.signal })
+    : await http.get<ApiEnvelope<CategoryDef[]>>('/v1/categories')
   return res.data
 }
 
 /** GET /v1/categories/stats —— 只读聚合：每类篇数与平均置信度 */
-export async function categoryStats(): Promise<CategoryStat[]> {
-  const res = await http.get<ApiEnvelope<CategoryStat[]>>('/v1/categories/stats')
+export async function categoryStats(
+  options: { signal?: AbortSignal } = {},
+): Promise<CategoryStat[]> {
+  const res = options.signal
+    ? await http.get<ApiEnvelope<CategoryStat[]>>('/v1/categories/stats', {
+        signal: options.signal,
+      })
+    : await http.get<ApiEnvelope<CategoryStat[]>>('/v1/categories/stats')
   return res.data
 }

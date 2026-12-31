@@ -1,0 +1,3 @@
+FROM news-v3-web:1.0.0
+COPY dist /usr/share/nginx/html
+COPY dist /usr/share/nginx/html/insight

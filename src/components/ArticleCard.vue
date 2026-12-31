@@ -8,7 +8,8 @@ import { RouterLink } from 'vue-router'
 import { ArrowRight } from '@element-plus/icons-vue'
 import ScoreBadge from './ScoreBadge.vue'
 import SearchHighlight from './SearchHighlight.vue'
-import { displayPublishedAt, formatDate, scoreLevel, scoreToPercent } from '@/utils/format'
+import { displayPublishedAt, formatDate, scoreToPercent } from '@/utils/format'
+import { isHighValue, type ValueBand } from '@/utils/relevance'
 import { categoryName } from '@/constants/categories'
 import { sourceName } from '@/constants/sources'
 
@@ -25,13 +26,15 @@ const props = withDefaults(
     industry?: string | null
     /** 行业显示名；来自 /v1/industries，由页面查好传入 */
     industryName?: string | null
-    /** 相关度（0-1）。不传则不显示评分 */
+    /** 价值分（0-1，调用方优先传 value_score，缺失回退 relevance_score）。不传则不显示评分 */
     score?: number | null
+    /** 服务端价值档位；传入时优先用于配色与高价值判断 */
+    valueBand?: ValueBand | null
     /** 命中的关键词，用于标题高亮 */
     matchedTerms?: string[]
     /** 关键要素摘要，如「截止 2026-11-30」「补贴 50 万」 */
     highlights?: string[]
-    /** 列表接口无结构化要素时的 AI 摘要句（仅高相关度显示） */
+    /** 列表接口无结构化要素时的 AI 摘要句（仅高价值显示） */
     summary?: string
     /** 显示“查看详情 →” */
     showMore?: boolean
@@ -42,6 +45,7 @@ const props = withDefaults(
     industry: null,
     industryName: null,
     score: null,
+    valueBand: null,
     matchedTerms: () => [],
     highlights: () => [],
     summary: '',
@@ -50,18 +54,14 @@ const props = withDefaults(
 )
 
 const percent = computed(() => scoreToPercent(props.score))
-/** 规范：只有高相关度（≥80）的公告才展示关键要素摘要 */
-const showHighlights = computed(
-  () =>
-    props.highlights.length > 0 && percent.value !== null && scoreLevel(percent.value) === 'high',
+/** 高价值判断：优先 value_band === high，缺失回退显示分 ≥80 */
+const highValue = computed(() =>
+  isHighValue({ value_score: props.score, value_band: props.valueBand }),
 )
-/** 摘要同样只在高相关度时出现（规划书：仅高相关公告显示要素摘要） */
-const showSummary = computed(
-  () =>
-    props.summary.trim().length > 0 &&
-    percent.value !== null &&
-    scoreLevel(percent.value) === 'high',
-)
+/** 规范：只有高价值的公告才展示关键要素摘要 */
+const showHighlights = computed(() => props.highlights.length > 0 && highValue.value)
+/** 摘要同样只在高价值时出现（规划书：仅高价值公告显示要素摘要） */
+const showSummary = computed(() => props.summary.trim().length > 0 && highValue.value)
 
 const emit = defineEmits<{
   (e: 'click', articleId: string): void
@@ -86,7 +86,12 @@ const publishedText = computed(() =>
         </el-tag>
         <span class="card__source">来源：{{ sourceName(source) }}</span>
         <span class="card__date">{{ publishedText }}</span>
-        <ScoreBadge v-if="percent !== null" :score="score ?? null" class="card__score" />
+        <ScoreBadge
+          v-if="percent !== null"
+          :score="score ?? null"
+          :band="valueBand"
+          class="card__score"
+        />
       </div>
 
       <h2 class="card__title">

@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { HttpError } from '@/api/http'
 import { LOCK_DURATION_MS, MAX_LOGIN_ATTEMPTS, useAuthStore } from '@/stores/auth'
-import { STORAGE_KEYS } from '@/utils/storageKeys'
+import { STORAGE_KEYS, searchHistoryKey } from '@/utils/storageKeys'
 
 const loginMock = vi.fn()
 const logoutMock = vi.fn()
@@ -241,3 +241,159 @@ describe('auth store：按账号锁定与竞态防护', () => {
     await expect(auth.login('admin', 'secret123')).resolves.toMatchObject({ ok: true })
   })
 })
+
+describe('auth store：搜索历史隔离、退出/401 清理与边界分支', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+    loginMock.mockReset()
+    logoutMock.mockReset()
+    meMock.mockReset()
+  })
+
+  function seedSearchHistory() {
+    localStorage.setItem(STORAGE_KEYS.SEARCH_HISTORY, JSON.stringify(['legacy']))
+    localStorage.setItem(searchHistoryKey(1), JSON.stringify(['用户A的词']))
+    localStorage.setItem(searchHistoryKey(2), JSON.stringify(['用户B的词']))
+  }
+
+  it('显式登出后清除所有搜索历史键（含设备级与各用户命名空间）', async () => {
+    loginMock.mockResolvedValue({ token: 'tok-1', expires_at: '', user: USER })
+    logoutMock.mockResolvedValue(undefined)
+    const auth = useAuthStore()
+    await auth.login('admin', 'secret123')
+    seedSearchHistory()
+    await auth.logout()
+    expect(localStorage.getItem(STORAGE_KEYS.SEARCH_HISTORY)).toBeNull()
+    expect(localStorage.getItem(searchHistoryKey(1))).toBeNull()
+    expect(localStorage.getItem(searchHistoryKey(2))).toBeNull()
+  })
+
+  it('401 会话失效（clearSession）同样清空搜索历史，不残留上一位用户数据', async () => {
+    loginMock.mockResolvedValue({ token: 'tok-1', expires_at: '', user: USER })
+    const auth = useAuthStore()
+    await auth.login('admin', 'secret123')
+    seedSearchHistory()
+    auth.clearSession()
+    expect(auth.isLoggedIn).toBe(false)
+    expect(localStorage.getItem(searchHistoryKey(1))).toBeNull()
+    expect(localStorage.getItem(searchHistoryKey(2))).toBeNull()
+    expect(localStorage.getItem(STORAGE_KEYS.SEARCH_HISTORY)).toBeNull()
+    // 换账号登录后看不到 A 的历史
+    loginMock.mockResolvedValueOnce({
+      token: 'tok-2',
+      expires_at: '',
+      user: { ...USER, id: 2, username: 'bob', role: 'user', is_admin: false },
+    })
+    await auth.login('bob', 'secret123')
+    expect(localStorage.getItem(searchHistoryKey(2))).toBeNull()
+  })
+
+  it('新登录会清掉残留的旧设备级搜索历史，避免跨账号串号', async () => {
+    localStorage.setItem(STORAGE_KEYS.SEARCH_HISTORY, JSON.stringify(['残留']))
+    localStorage.setItem(searchHistoryKey(9), JSON.stringify(['上一位']))
+    loginMock.mockResolvedValue({ token: 'tok-2', expires_at: '', user: USER })
+    const auth = useAuthStore()
+    await auth.login('admin', 'secret123')
+    expect(localStorage.getItem(STORAGE_KEYS.SEARCH_HISTORY)).toBeNull()
+    expect(localStorage.getItem(searchHistoryKey(9))).toBeNull()
+  })
+
+  it('登出时后端不可达也清本地会话与搜索历史', async () => {
+    loginMock.mockResolvedValue({ token: 'tok-1', expires_at: '', user: USER })
+    logoutMock.mockRejectedValue(new Error('down'))
+    const auth = useAuthStore()
+    await auth.login('admin', 'secret123')
+    seedSearchHistory()
+    await auth.logout()
+    expect(auth.isLoggedIn).toBe(false)
+    expect(localStorage.getItem(searchHistoryKey(1))).toBeNull()
+  })
+
+  it('会话持久化只成功一半时回滚两边键，不留下半截会话', async () => {
+    const original = Storage.prototype.setItem
+    let calls = 0
+    const spy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      calls += 1
+      if (key === STORAGE_KEYS.AUTH_TOKEN) throw new DOMException('quota', 'QuotaExceededError')
+      original.call(this, key, value)
+    })
+    loginMock.mockResolvedValue({ token: 'tok-1', expires_at: '', user: USER })
+    const auth = useAuthStore()
+    await auth.login('admin', 'secret123')
+    expect(calls).toBeGreaterThan(0)
+    expect(localStorage.getItem(STORAGE_KEYS.AUTH_USER)).toBeNull()
+    expect(localStorage.getItem(STORAGE_KEYS.AUTH_TOKEN)).toBeNull()
+    spy.mockRestore()
+  })
+
+  it('锁定记录中的坏数据被规范化；锁定到期后停止计时器', async () => {
+    localStorage.setItem(
+      STORAGE_KEYS.AUTH_LOCK,
+      JSON.stringify({
+        active: 'alice',
+        accounts: {
+          alice: { failed: -3, lockedUntil: 'soon' },
+          bob: { failed: 2, lockedUntil: Date.now() + 30_000 },
+        },
+      }),
+    )
+    const auth = useAuthStore()
+    expect(auth.isAccountLocked('alice')).toBe(false)
+    expect(auth.isAccountLocked('bob')).toBe(true)
+    expect(auth.remainingAttempts).toBe(5)
+    expect(auth.lockRemainingFor('bob')).toBeGreaterThan(0)
+    expect(auth.lockRemainingFor('unknown')).toBe(0)
+  })
+
+  it('423 带分钟文案时按分钟数锁定；已有更晚锁定时间时保留较晚者', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-30T10:00:00Z'))
+    loginMock.mockRejectedValue(new HttpError(423, '账号已锁定 5 分钟'))
+    const auth = useAuthStore()
+    const first = await auth.login('alice', 'bad')
+    expect(first.reason).toBe('locked')
+    expect(first.remainingSeconds).toBe(300)
+    // 再试一次更短的 1 分钟：仍保留原 5 分钟锁定
+    loginMock.mockRejectedValue(new HttpError(423, '账号已锁定 1 分钟'))
+    const second = await auth.login('alice', 'bad')
+    expect(second.reason).toBe('locked')
+    expect(auth.lockRemainingFor('alice')).toBe(300)
+    vi.advanceTimersByTime(6 * 60_000)
+    expect(auth.isAccountLocked('alice')).toBe(false)
+    vi.useRealTimers()
+  })
+
+  it('锁定时再次登录直接拒绝；applyUser 更新本地快照', async () => {
+    loginMock.mockRejectedValue(new HttpError(423, '账号已锁定 15 分钟'))
+    const auth = useAuthStore()
+    await auth.login('alice', 'bad')
+    const locked = await auth.login('alice', 'good')
+    expect(locked.reason).toBe('locked')
+    expect(lockSpyCalls()).toBe(1)
+    auth.applyUser({ ...USER, display_name: '改名' })
+    expect(auth.displayName).toBe('改名')
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEYS.AUTH_USER) ?? '{}').display_name).toBe(
+      '改名',
+    )
+  })
+
+  it('401 未带剩余次数文案时按本地计数累计', async () => {
+    loginMock.mockRejectedValue(new HttpError(401, '用户名或密码错误'))
+    const auth = useAuthStore()
+    const first = await auth.login('alice', 'bad')
+    expect(first.reason).toBe('wrong-password')
+    expect(auth.remainingAttempts).toBe(4)
+    const second = await auth.login('alice', 'bad')
+    expect(second.reason).toBe('wrong-password')
+    expect(auth.remainingAttempts).toBe(3)
+  })
+})
+
+function lockSpyCalls(): number {
+  return loginMock.mock.calls.length
+}

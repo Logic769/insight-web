@@ -13,8 +13,10 @@ services:
       - "${WEB_HTTPS_PORT:-443}:443"
     environment:
       SERVER_NAME: ${SERVER_NAME:-localhost}
-      # 由 Nginx 反代注入，前端产物里不出现密钥
-      INSIGHT_API_KEY: ${INSIGHT_API_KEY:-}
+      # 由 Nginx 反代注入，前端产物里不出现密钥。独立于后端 INSIGHT_API_KEY：
+      # 默认留空，Nginx 只透传客户端自带的 X-API-Key；显式设置 WEB_INSIGHT_API_KEY
+      # 才会给既无 Authorization 也无 X-API-Key 的匿名请求注入服务 key。
+      INSIGHT_API_KEY: ${WEB_INSIGHT_API_KEY:-}
     # 生产环境把正式证书放进 ./deploy/certs 后取消注释；默认使用镜像内自签证书
     # volumes:
     #   - ./deploy/certs:/etc/nginx/certs:ro

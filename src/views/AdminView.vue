@@ -591,7 +591,10 @@ onMounted(() => {
         <h1 class="admin__title">管理控制台</h1>
         <p class="admin__subtitle">站点、账号、统计与操作日志（仅管理员可见）</p>
       </div>
-      <span class="badge">管理员</span>
+      <div class="admin__head-actions">
+        <RouterLink to="/jobs" class="admin__jobs-link">作业状态</RouterLink>
+        <span class="badge">管理员</span>
+      </div>
     </header>
 
     <el-tabs v-model="activeTab" class="tabs" aria-label="管理控制台分区">
@@ -646,15 +649,15 @@ onMounted(() => {
 
       <div class="charts">
         <article class="chart-card">
-          <h3 class="chart-card__title">采集趋势</h3>
+          <h2 class="chart-card__title">采集趋势</h2>
           <div ref="dailyRef" class="chart" role="img" aria-label="采集趋势折线图" />
         </article>
         <article class="chart-card">
-          <h3 class="chart-card__title">分类分布</h3>
+          <h2 class="chart-card__title">分类分布</h2>
           <div ref="categoryRef" class="chart" role="img" aria-label="分类分布饼图" />
         </article>
         <article class="chart-card">
-          <h3 class="chart-card__title">分析任务成功率</h3>
+          <h2 class="chart-card__title">分析任务成功率</h2>
           <div ref="jobsRef" class="chart" role="img" aria-label="任务成功率仪表盘" />
           <p v-if="stats" class="chart-card__hint">
             成功 {{ stats.jobs.succeeded ?? 0 }} / 失败 {{ stats.jobs.failed ?? 0 }}

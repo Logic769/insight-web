@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { readJson, readText, removeKey, writeJson, writeText } from '@/utils/storage'
-import { STORAGE_KEYS } from '@/utils/storageKeys'
+import { clearSearchHistoryStorage, STORAGE_KEYS } from '@/utils/storageKeys'
 import { setAuthToken } from '@/api/http'
 import { HttpError } from '@/api/http'
 import { login as loginApi, logout as logoutApi, me as meApi, type AuthUser } from '@/api/auth'
@@ -213,6 +213,8 @@ export const useAuthStore = defineStore('auth', () => {
     setAuthToken('')
     removeKey(STORAGE_KEYS.AUTH_TOKEN)
     removeKey(STORAGE_KEYS.AUTH_USER)
+    // 搜索历史属于用户作用域数据：退出 / 401 会话失效 / 切换账号时必须一并清理
+    clearSearchHistoryStorage()
   }
 
   async function login(name: string, password: string): Promise<LoginResult> {
@@ -239,6 +241,8 @@ export const useAuthStore = defineStore('auth', () => {
 
     try {
       const session = await loginApi(trimmed, password)
+      // 新会话不复用上一位用户的设备级搜索历史（含未走 logout 的异常残留）
+      clearSearchHistoryStorage()
       persistSession(session.token, session.user)
       resetLock()
       return { ok: true, message: '' }

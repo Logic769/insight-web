@@ -31,7 +31,7 @@ describe('listSources', () => {
   it('返回后端给的来源统计', async () => {
     const spy = vi.spyOn(http, 'get').mockResolvedValue({ data: SAMPLE })
     await expect(listSources()).resolves.toEqual(SAMPLE)
-    expect(spy).toHaveBeenCalledWith('/v1/sources')
+    expect(spy).toHaveBeenCalledWith('/v1/sources', { signal: expect.any(AbortSignal) })
   })
 
   it('命中缓存后不再请求后端', async () => {
@@ -87,6 +87,70 @@ describe('listSources', () => {
     await oldCall
     await expect(listSources()).resolves.toEqual(fresh)
     expect(spy).toHaveBeenCalledTimes(2)
+  })
+
+  it('M-1：首个调用者取消不影响第二个调用者，也不中止共享底层请求', async () => {
+    let resolveFetch!: (value: { data: SourceStat[] }) => void
+    let underlyingSignal: AbortSignal | undefined
+    const spy = vi.spyOn(http, 'get').mockImplementation(((
+      _path: string,
+      options?: { signal?: AbortSignal },
+    ) => {
+      underlyingSignal = options?.signal
+      return new Promise((resolve) => {
+        resolveFetch = resolve
+      })
+    }) as never)
+    const c1 = new AbortController()
+    const c2 = new AbortController()
+    const p1 = listSources(false, { signal: c1.signal })
+    const p2 = listSources(false, { signal: c2.signal })
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(underlyingSignal).toBeInstanceOf(AbortSignal)
+
+    c1.abort()
+    await expect(p1).rejects.toMatchObject({ status: 0, machineCode: 'canceled' })
+    expect(underlyingSignal?.aborted).toBe(false)
+
+    resolveFetch({ data: SAMPLE })
+    await expect(p2).resolves.toEqual(SAMPLE)
+    expect(underlyingSignal?.aborted).toBe(false)
+    // 结果已写入缓存，后续调用不再请求
+    await expect(listSources()).resolves.toEqual(SAMPLE)
+    expect(spy).toHaveBeenCalledTimes(1)
+  })
+
+  it('M-1：所有调用者都取消时才中止底层请求，随后可重新发起', async () => {
+    let underlyingSignal: AbortSignal | undefined
+    const spy = vi
+      .spyOn(http, 'get')
+      .mockImplementationOnce(((_path: string, options?: { signal?: AbortSignal }) => {
+        underlyingSignal = options?.signal
+        return new Promise(() => {})
+      }) as never)
+      .mockResolvedValueOnce({ data: SAMPLE })
+    const c1 = new AbortController()
+    const c2 = new AbortController()
+    const p1 = listSources(false, { signal: c1.signal })
+    const p2 = listSources(false, { signal: c2.signal })
+    c1.abort()
+    await expect(p1).rejects.toMatchObject({ machineCode: 'canceled' })
+    expect(underlyingSignal?.aborted).toBe(false)
+    c2.abort()
+    await expect(p2).rejects.toMatchObject({ machineCode: 'canceled' })
+    expect(underlyingSignal?.aborted).toBe(true)
+    await expect(listSources()).resolves.toEqual(SAMPLE)
+    expect(spy).toHaveBeenCalledTimes(2)
+  })
+
+  it('M-1：已取消的 signal 不发请求', async () => {
+    const spy = vi.spyOn(http, 'get').mockResolvedValue({ data: SAMPLE })
+    const c = new AbortController()
+    c.abort()
+    await expect(listSources(false, { signal: c.signal })).rejects.toMatchObject({
+      machineCode: 'canceled',
+    })
+    expect(spy).not.toHaveBeenCalled()
   })
 })
 

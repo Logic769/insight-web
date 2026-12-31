@@ -22,9 +22,9 @@
 ## 功能特性
 
 - **登录与权限**：账号密码登录、登录态持久化、路由登录守卫、管理员 / 普通用户角色权限、临时密码强制改密
-- **首页总览**：今日新增、近 7 天高相关度公告、待办申报事项、Top 10 个性化推荐，数据每 5 分钟自动刷新
+- **首页总览**：今日新增、近 7 天高价值公告、待办申报事项、Top 10 个性化推荐，数据每 5 分钟自动刷新
 - **分类浏览**：六大一级分类（项目申报 / 行业政策 / 人才申报 / 企业资质申报 / 资金补贴 / 其他）的统计与最新文章
-- **信息检索**：关键词检索、分类 / 行业 / 来源 / 发布时间筛选、相关度排序、高相关要素摘要
+- **信息检索**：关键词检索、分类 / 行业 / 来源 / 发布时间筛选、关键词相关度排序、高价值要素摘要
 - **公告详情**：标签、抽取字段、申报准备清单、正文、原文链接
 - **个人中心**：个人资料、收藏、浏览历史、个性化设置、搜索历史、修改密码
 - **管理控制台**：统计看板、站点管理、账号管理、操作日志
@@ -75,7 +75,8 @@ npm run dev
 | `VITE_API_BASE_URL` | 前端请求 API 的公共前缀 | `/api` | 是 |
 | `VITE_BASE` | 部署子路径（构建参数，如 `/insight/`） | `/` | 是 |
 | `INSIGHT_API_URL` | 开发服务器 `/api` 代理转发目标 | `http://127.0.0.1:8020` | 否 |
-| `INSIGHT_API_KEY` | 开发代理 / Nginx 注入的 `X-API-Key` 请求头 | 空 | 否 |
+| `INSIGHT_API_KEY` | 开发代理 / Nginx 使用的 `X-API-Key` 请求头 | 空 | 否 |
+| `WEB_INSIGHT_API_KEY` | 生产 compose 传入 Nginx 的匿名请求兜底服务 key（默认留空，不建议设置） | 空 | 否 |
 
 > 只有 `VITE_` 前缀的变量会进入浏览器产物，**不要把任何密钥写进 VITE_ 变量**。本地密钥放在 `.env.development.local`（已被 `.gitignore` 忽略）。后端起服务时如果设置了 `INSIGHT_API_KEY` 而本地未配置，业务请求会返回 401。
 
@@ -164,8 +165,8 @@ docker compose up -d web
 - Nginx 已配置 Gzip、`/assets` 一年 immutable 缓存、SPA history 回退，以及 `/api/` 到 `news-insight:8020` 的反向代理。
 - 前端容器需加入后端的 Docker 网络（默认 `news-insight_default`，可通过 `INSIGHT_NETWORK` 覆盖）。
 - 部署到子路径时使用构建参数：`VITE_BASE=/insight/`、`VITE_API_BASE_URL=/insight/api`。
-- 生产 Nginx 模板（`deploy/nginx.conf.template`）对 `X-API-Key` 采用「透传优先、回落兜底」：客户端自带 `X-API-Key` 时原样透传，未带时才回落到 `INSIGHT_API_KEY` 环境变量（不会打进前端产物）；未配置 `INSIGHT_API_KEY` 时，客户端自带的 `X-API-Key` 不再被覆盖成空串。
-- 只要部署时配置了 `INSIGHT_API_KEY`，不带 `X-API-Key` 的浏览器请求（只带 `Authorization`）仍会获得服务 key；把这类部署直接暴露到公网时，务必配合登录鉴权或使用只读 key。
+- 生产 Nginx 模板（`deploy/nginx.conf.template`）对 `X-API-Key` 采用「客户端显式携带即透传」：浏览器请求不会在未登录时被自动注入服务 key；带 `Authorization` 的请求即使未带 `X-API-Key` 也不会回落到服务 key，避免过期/伪造 Bearer 被 Nginx 补成服务级凭据。
+- 只有既无 `Authorization` 也无 `X-API-Key` 的请求，才会回落到 compose 传入的 `INSIGHT_API_KEY`（即 `WEB_INSIGHT_API_KEY`）。仓库 `docker-compose.yml` 把它默认设为空，因此默认部署不会给匿名请求注入服务级 key；只有显式设置 `WEB_INSIGHT_API_KEY` 的受信内网部署才会启用该兜底，直接暴露公网时务必保持为空。
 - `INSIGHT_API_KEY` 会写进 Nginx 配置的双引号字符串，值里不要包含 `$`、`"`、`\`，否则渲染后的配置会被 Nginx 当成变量或转义而启动失败。
 
 SPA 部署必须配置 history fallback，否则刷新子路由会 404：

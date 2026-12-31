@@ -54,3 +54,17 @@ export function removeKey(key: string): void {
     // ignore
   }
 }
+
+/** 删除所有以 prefix 开头的键（用于按用户命名空间清理搜索历史等） */
+export function removeKeysWithPrefix(prefix: string): void {
+  try {
+    const keys: string[] = []
+    for (let index = 0; index < localStorage.length; index += 1) {
+      const key = localStorage.key(index)
+      if (key !== null && key.startsWith(prefix)) keys.push(key)
+    }
+    for (const key of keys) localStorage.removeItem(key)
+  } catch {
+    // ignore
+  }
+}

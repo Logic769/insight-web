@@ -14,17 +14,18 @@
  * 前端只渲染该字段；缺失时用 MarkdownIt（html:false）把纯文本转义后渲染。
  * 目录由渲染后的 h2/h3 动态提取，不依赖服务端注入 id。
  *
- * 相关度：详情接口返回文章级语义相关度 relevance_score（0-1）与 relevance_reason
- * （AI 摘要句），头部展示相关度徽标；高相关（≥80 分）时展示「AI 要素摘要」，
- * 关键信息卡保持原有逻辑（有抽取结果就展示），不随相关度隐藏。
+ * 价值分：详情接口返回文章价值分 value_score（0-1）、服务端档位 value_band 与
+ * relevance_reason（AI 摘要句），缺失回退 relevance_score；头部展示「价值 N」徽标；
+ * 高价值（优先 value_band=high，缺失回退显示分 ≥80）时展示「AI 要素摘要」，
+ * 关键信息卡保持原有逻辑（有抽取结果就展示），不随价值分隐藏。
  *
  * 规范缺口（后端暂未提供对应能力，界面按「能取到的就展示、取不到就明说」处理）：
  * - 浏览量：接口没有，不展示。
  * - 「相关推荐 3-5 条」：调 /v1/articles?category=X 排除自身取 5 条同分类最新公告，
  *   属同分类近似，不是相似度推荐（后端没有相似度接口）。取不到时整块不渲染。
  */
-import { computed, nextTick, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useNarrowViewport } from '@/composables/useNarrowViewport'
 import { useAuthStore } from '@/stores/auth'
 import MarkdownIt from 'markdown-it'
@@ -43,10 +44,17 @@ import {
 import { listArticles, type ArticleListItem } from '@/api/articles'
 import { addFavorite, removeFavorite } from '@/api/account'
 import { listTags, tagName, type TagDef } from '@/api/tags'
+import { isCanceledError } from '@/api/http'
+import {
+  forbiddenHint,
+  forbiddenMessage,
+  forbiddenStatusOf,
+  type PageState,
+} from '@/utils/pageState'
 import { categoryName } from '@/constants/categories'
 import { sourceName } from '@/constants/sources'
 import { displayPublishedAt, formatDateTime, formatNumber, scoreToPercent } from '@/utils/format'
-import { highRelevanceSummary } from '@/utils/relevance'
+import { highValueSummary, resolveValueScore } from '@/utils/relevance'
 
 const md = new MarkdownIt({ html: false, linkify: true, breaks: true })
 
@@ -159,26 +167,44 @@ const CATEGORY_FIELD_ORDER: Record<string, string[]> = {
 }
 
 const route = useRoute()
+const router = useRouter()
 const { isNarrow } = useNarrowViewport()
 const article = ref<ArticleDetail | null>(null)
 const checklist = ref<ArticleChecklist | null>(null)
 const tagDefs = ref<TagDef[]>([])
 const loading = ref(true)
 const error = ref('')
+/** 结构化权限态（401/403 来自 HttpError.status） */
+const forbiddenStatus = ref<401 | 403 | 0>(0)
+/** 次要区块失败或刷新失败但保留旧详情时为 partial */
+const partial = ref(false)
+const partialMessage = ref('')
 const favorited = ref(false)
 const favoriteLoading = ref(false)
 const favoriteError = ref('')
 const bodyRef = ref<HTMLElement | null>(null)
 const toc = ref<{ id: string; text: string; level: number }[]>([])
+/** 当前阅读到的章节 id：用于目录高亮与 aria-current */
+const activeTocId = ref('')
+/** 申报清单弹窗开关前的焦点元素：关闭后归还焦点 */
+const checklistTriggerEl = ref<HTMLElement | null>(null)
+let tocObserver: InstanceType<typeof window.IntersectionObserver> | null = null
+/** 点击目录后的平滑滚动期间锁定高亮，避免滚动过程把高亮抢回上一节 */
+let tocScrollLock = false
+let tocScrollLockTimer: ReturnType<typeof setTimeout> | null = null
 
 /** 详情页的请求序号：路由快速切换时防止旧响应覆盖新文章 */
 let loadRequestId = 0
 /** 清单请求序号：生成成功会作废更早的 GET，切换文章也会作废在途的生成请求 */
 let checklistRequestId = 0
+/** 切换文章/卸载时中止在途请求 */
+let loadController: AbortController | null = null
+let relatedController: AbortController | null = null
+let checklistActionController: AbortController | null = null
 
-/** AI 要素摘要：仅高相关且理由非空白时展示，空字符串不会被渲染成空卡片 */
+/** AI 要素摘要：仅高价值且理由非空白时展示，空字符串不会被渲染成空卡片 */
 const relevanceSummary = computed(() =>
-  highRelevanceSummary(article.value?.relevance_score, article.value?.relevance_reason),
+  highValueSummary(article.value ?? {}, article.value?.relevance_reason),
 )
 
 /** 优先渲染后端清洗过的 body_html；缺失时把纯文本按 Markdown（禁 HTML）转义渲染 */
@@ -188,12 +214,54 @@ const bodyHtml = computed(() => {
   return md.render(article.value?.body ?? '')
 })
 
+function disconnectTocObserver(): void {
+  tocObserver?.disconnect()
+  tocObserver = null
+}
+
+/** 滚动时按标题位置更新当前章节；无 IntersectionObserver 或 jsdom 下的兜底 */
+function updateActiveTocFromScroll(): void {
+  if (tocScrollLock) return
+  const root = bodyRef.value
+  if (!root || toc.value.length === 0) return
+  let current = toc.value[0]?.id ?? ''
+  for (const item of toc.value) {
+    const heading = document.getElementById(item.id)
+    if (!heading) continue
+    if (heading.getBoundingClientRect().top <= 120) current = item.id
+    else break
+  }
+  if (current) activeTocId.value = current
+}
+
+function observeTocHeadings(headings: HTMLElement[]): void {
+  disconnectTocObserver()
+  if (typeof window.IntersectionObserver !== 'function' || headings.length === 0) return
+  const visible = new Set<string>()
+  tocObserver = new window.IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        const id = (entry.target as HTMLElement).id
+        if (entry.isIntersecting) visible.add(id)
+        else visible.delete(id)
+      }
+      if (tocScrollLock) return
+      const first = toc.value.find((item) => visible.has(item.id))
+      if (first) activeTocId.value = first.id
+    },
+    { rootMargin: '-96px 0px -65% 0px', threshold: 0 },
+  )
+  for (const heading of headings) tocObserver.observe(heading)
+}
+
 /** 目录跳转：渲染后从正文 h2/h3 提取标题并补锚点，不依赖服务端 id */
 async function buildToc(): Promise<void> {
   await nextTick()
+  disconnectTocObserver()
   const root = bodyRef.value
   if (!root) {
     toc.value = []
+    activeTocId.value = ''
     return
   }
   const headings = Array.from(root.querySelectorAll<HTMLElement>('h2, h3'))
@@ -206,10 +274,27 @@ async function buildToc(): Promise<void> {
       level: heading.tagName === 'H2' ? 2 : 3,
     }
   })
+  activeTocId.value = toc.value[0]?.id ?? ''
+  observeTocHeadings(headings)
 }
 
 function jumpToSection(id: string): void {
-  document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  activeTocId.value = id
+  tocScrollLock = true
+  if (tocScrollLockTimer !== null) clearTimeout(tocScrollLockTimer)
+  tocScrollLockTimer = setTimeout(() => {
+    tocScrollLock = false
+    tocScrollLockTimer = null
+    updateActiveTocFromScroll()
+  }, 500)
+  const target = document.getElementById(id)
+  if (target && typeof target.scrollIntoView === 'function') {
+    target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
+}
+
+function onArticleScroll(): void {
+  updateActiveTocFromScroll()
 }
 
 /**
@@ -248,6 +333,43 @@ function compactFieldValue(raw: string): string {
   const text = raw.replace(/\s+/g, ' ').trim()
   if (text.length <= FIELD_VALUE_MAX_CHARS) return text
   return `${text.slice(0, FIELD_VALUE_MAX_CHARS - 1).trimEnd()}…`
+}
+
+const articleIsEmpty = computed(() => {
+  const detail = article.value
+  if (!detail) return false
+  const hasTitle = (detail.title ?? '').trim() !== ''
+  const hasBody = (detail.body ?? '').trim() !== '' || (detail.body_html ?? '').trim() !== ''
+  const hasTags = (detail.tags?.length ?? 0) > 0
+  const hasExtractions = Object.values(detail.extractions ?? {}).some(
+    (schema) => Object.keys(schema ?? {}).length > 0,
+  )
+  return (
+    !hasTitle &&
+    !hasBody &&
+    !hasTags &&
+    !hasExtractions &&
+    !((checklist.value?.items?.length ?? 0) > 0)
+  )
+})
+const articleState = computed<PageState>(() => {
+  if (forbiddenStatus.value) return 'forbidden'
+  if (loading.value) return article.value ? 'refreshing' : 'initialLoading'
+  if (article.value) {
+    if (articleIsEmpty.value) return 'empty'
+    return partial.value ? 'partial' : 'loaded'
+  }
+  if (error.value) return 'error'
+  return 'empty'
+})
+
+function goLogin(): void {
+  void router.push({ path: '/login', query: { redirect: route.fullPath } }).catch(() => undefined)
+}
+
+function markPartial(message: string): void {
+  partial.value = true
+  if (!partialMessage.value) partialMessage.value = message
 }
 
 const fields = computed<FieldRow[]>(() => {
@@ -305,8 +427,18 @@ async function toggleFavorite(): Promise<void> {
   favoriteLoading.value = true
   favoriteError.value = ''
   try {
-    if (next) await addFavorite(targetId)
-    else await removeFavorite(targetId)
+    if (next) {
+      await addFavorite(targetId)
+    } else {
+      const result = await removeFavorite(targetId)
+      // 只有服务端明确 removed===true 才确认取消；false/空响应/缺字段都保持原状态
+      if (result?.removed !== true) {
+        if (article.value?.article_id === targetId) {
+          favoriteError.value = '取消收藏未生效（服务端未确认移除），请刷新页面后重试'
+        }
+        return
+      }
+    }
     if (article.value?.article_id === targetId) favorited.value = next
   } catch (err) {
     if (article.value?.article_id === targetId) {
@@ -324,24 +456,59 @@ async function toggleFavorite(): Promise<void> {
  */
 const related = ref<ArticleListItem[]>([])
 
-async function loadRelated(id: string, category: string | null, requestId: number): Promise<void> {
+async function loadRelated(
+  id: string,
+  category: string | null,
+  requestId: number,
+  signal: AbortController['signal'],
+): Promise<void> {
   if (!category) {
     related.value = []
     return
   }
   try {
-    const page = await listArticles({ category, limit: 6, sort: 'published_desc' })
+    const page = await listArticles({ category, limit: 6, sort: 'published_desc', signal })
     if (requestId !== loadRequestId) return
     related.value = page.items.filter((item) => item.article_id !== id).slice(0, 5)
-  } catch {
-    // 推荐是次要信息，失败就整块不渲染，不打扰正文阅读
-    if (requestId === loadRequestId) related.value = []
+  } catch (err) {
+    // 推荐是次要信息，失败就整块不渲染，不打扰正文阅读；页面状态标 partial
+    if (isCanceledError(err) || signal.aborted) return
+    if (requestId === loadRequestId) {
+      related.value = []
+      markPartial('同分类公告加载失败，已显示可用正文。')
+    }
   }
 }
 
 /** 申报清单弹窗（规范模块四（7）：弹窗展示 + 支持下载） */
 const checklistOpen = ref(false)
 const checklistLoading = ref(false)
+
+function triggerElementOf(trigger?: Event | HTMLElement): HTMLElement | null {
+  if (trigger instanceof HTMLElement) return trigger
+  const current = trigger?.currentTarget
+  if (current instanceof HTMLElement) return current
+  const active = document.activeElement
+  return active instanceof HTMLElement && active !== document.body ? active : null
+}
+
+function openChecklistDialog(trigger?: Event | HTMLElement): void {
+  checklistTriggerEl.value = triggerElementOf(trigger)
+  checklistOpen.value = true
+}
+
+function onChecklistClosed(): void {
+  const target = checklistTriggerEl.value
+  checklistTriggerEl.value = null
+  void nextTick(() => {
+    if (target && document.contains(target)) {
+      target.focus()
+      return
+    }
+    // 生成成功后「生成申报清单」按钮已被「弹窗查看」替换：焦点归还给新的清单入口，而不是落到 body
+    document.querySelector<HTMLElement>('.checklist__trigger')?.focus()
+  })
+}
 const checklistError = ref('')
 /** 初始 GET 是否在途：在途时不让生成按钮抢跑，避免旧请求被作废 */
 const checklistFetching = ref(false)
@@ -371,24 +538,33 @@ const canGenerateChecklist = computed(
 /** 已有清单对象（哪怕是空清单）：空清单也要能走 force=true 重新生成 */
 const hasChecklist = computed(() => checklist.value !== null)
 
-async function generateChecklistAction(force = false): Promise<void> {
+async function generateChecklistAction(
+  force = false,
+  trigger?: Event | HTMLElement,
+): Promise<void> {
   const item = article.value
   if (!item || checklistLoading.value) return
+  const triggerEl = triggerElementOf(trigger)
   const targetId = item.article_id
   const requestId = ++generateRequestId
+  checklistActionController?.abort()
+  const actionController = new AbortController()
+  checklistActionController = actionController
   checklistLoading.value = true
   checklistError.value = ''
   try {
-    const result = await generateChecklist(targetId, force)
+    const result = await generateChecklist(targetId, force, { signal: actionController.signal })
     // 生成期间可能已切换文章或开始新一轮生成：旧响应绝不能写到当前页面
     if (requestId !== generateRequestId || article.value?.article_id !== targetId) return
     // 生成成功才作废在途的初始 GET：失败时初始 GET 的结果仍然有效
     checklistRequestId += 1
     checklistFetching.value = false
     checklist.value = result
+    checklistTriggerEl.value = triggerEl
     checklistOpen.value = true
   } catch (err) {
     if (requestId === generateRequestId && article.value?.article_id === targetId) {
+      if (actionController.signal.aborted || isCanceledError(err)) return
       checklistError.value = err instanceof Error ? err.message : '申报清单生成失败'
     }
   } finally {
@@ -425,61 +601,113 @@ function downloadChecklist(): void {
   URL.revokeObjectURL(url)
 }
 
+function clearTocScrollLock(): void {
+  if (tocScrollLockTimer !== null) {
+    clearTimeout(tocScrollLockTimer)
+    tocScrollLockTimer = null
+  }
+  tocScrollLock = false
+}
+
 async function load(id: string): Promise<void> {
+  const keepExisting = article.value?.article_id === id
+  loadController?.abort()
+  const controller = new AbortController()
+  loadController = controller
+  relatedController?.abort()
+  const relController = new AbortController()
+  relatedController = relController
+  checklistActionController?.abort()
+  checklistActionController = null
   const requestId = ++loadRequestId
   const checklistRequest = ++checklistRequestId
   loading.value = true
   error.value = ''
-  article.value = null
-  checklist.value = null
-  related.value = []
-  favorited.value = false
+  forbiddenStatus.value = 0
+  partial.value = false
+  partialMessage.value = ''
   favoriteLoading.value = false
   favoriteError.value = ''
-  toc.value = []
   checklistOpen.value = false
   checklistError.value = ''
   checklistLoading.value = false
   checklistFetching.value = false
+  clearTocScrollLock()
+  if (!keepExisting) {
+    article.value = null
+    checklist.value = null
+    related.value = []
+    tagDefs.value = []
+    favorited.value = false
+    toc.value = []
+    activeTocId.value = ''
+    disconnectTocObserver()
+  }
   try {
-    const detail = await getArticle(id)
+    const detail = await getArticle(id, { signal: controller.signal })
     if (requestId !== loadRequestId) return
     article.value = detail
     favorited.value = Boolean(detail.is_favorite)
     favoriteError.value = ''
+    partial.value = false
+    partialMessage.value = ''
     void buildToc()
-    // 词表与清单是次要信息：失败只影响对应区块，不把整页打回错误态
-    void listTags()
+    // 词表与清单是次要信息：失败只影响对应区块，不把整页打回错误态，但页面标 partial
+    void listTags({ signal: controller.signal })
       .then((defs) => {
         if (requestId === loadRequestId) tagDefs.value = defs
       })
-      .catch(() => undefined)
+      .catch((err) => {
+        if (requestId !== loadRequestId) return
+        if (controller.signal.aborted || isCanceledError(err)) return
+        markPartial('标签词表加载失败，已显示可用内容。')
+      })
     // 不适用清单的文章直接不发请求：既省一次往返，也避免必然的 404 出现在控制台
     if (isChecklistApplicable.value) {
       checklistFetching.value = true
-      void getChecklist(id)
+      void getChecklist(id, { signal: controller.signal })
         .then((result) => {
           // 生成成功会推进 checklistRequestId，迟到的 404/null 不得清空新生成的清单
           if (requestId === loadRequestId && checklistRequest === checklistRequestId) {
             checklist.value = result
           }
         })
-        .catch(() => undefined)
+        .catch((err) => {
+          // 只有明确业务码的「没有清单」才会被 API 层转成 null；其它错误显式提示
+          if (requestId === loadRequestId && checklistRequest === checklistRequestId) {
+            if (controller.signal.aborted || isCanceledError(err)) return
+            checklistError.value = err instanceof Error ? err.message : '申报清单加载失败'
+            markPartial('申报清单加载失败，已显示其余内容。')
+          }
+        })
         .finally(() => {
           if (requestId === loadRequestId && checklistRequest === checklistRequestId) {
             checklistFetching.value = false
           }
         })
     }
-    void loadRelated(id, detail.category, requestId)
+    void loadRelated(id, detail.category, requestId, relController.signal)
   } catch (err) {
     if (requestId !== loadRequestId) return
-    error.value = err instanceof Error ? err.message : '加载公告详情失败'
+    if (controller.signal.aborted || isCanceledError(err)) return
+    const status = forbiddenStatusOf(err)
+    if (status) {
+      forbiddenStatus.value = status
+      error.value = forbiddenMessage(status, '该公告')
+      return
+    }
+    const message = err instanceof Error ? err.message : '加载公告详情失败'
+    if (keepExisting && article.value) {
+      // 保留旧详情并明确标「更新失败，显示上次结果」
+      markPartial(`更新失败，显示上次结果：${message}`)
+      error.value = ''
+    } else {
+      error.value = message
+    }
   } finally {
     if (requestId === loadRequestId) loading.value = false
   }
 }
-
 watch(
   () => route.params.id,
   (id) => {
@@ -487,10 +715,31 @@ watch(
   },
   { immediate: true },
 )
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('scroll', onArticleScroll, { passive: true })
+}
+
+onBeforeUnmount(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('scroll', onArticleScroll)
+  }
+  disconnectTocObserver()
+  clearTocScrollLock()
+  loadController?.abort()
+  loadController = null
+  relatedController?.abort()
+  relatedController = null
+  checklistActionController?.abort()
+  checklistActionController = null
+  loadRequestId += 1
+  checklistRequestId += 1
+  generateRequestId += 1
+})
 </script>
 
 <template>
-  <section class="article">
+  <section class="article" :data-state="articleState">
     <nav class="crumbs" aria-label="面包屑">
       <RouterLink to="/">首页</RouterLink>
       <span class="crumbs__sep">/</span>
@@ -505,15 +754,53 @@ watch(
       <span class="crumbs__current">公告详情</span>
     </nav>
 
-    <SkeletonList v-if="loading" :rows="6" :with-badge="false" />
+    <p
+      v-if="articleState === 'refreshing'"
+      class="block-refreshing"
+      role="status"
+      aria-live="polite"
+    >
+      正在刷新详情…
+    </p>
 
-    <EmptyState v-else-if="error" variant="error" title="公告加载失败" :description="error">
+    <SkeletonList v-if="articleState === 'initialLoading'" :rows="6" :with-badge="false" />
+
+    <EmptyState
+      v-else-if="articleState === 'forbidden'"
+      variant="error"
+      title="无权查看该公告"
+      :description="`${error}。${forbiddenHint(forbiddenStatus)}`"
+    >
+      <template #action>
+        <el-button v-if="forbiddenStatus === 401" type="primary" @click="goLogin">
+          重新登录
+        </el-button>
+        <span v-else>请联系管理员开通公告查看权限。</span>
+      </template>
+    </EmptyState>
+
+    <EmptyState
+      v-else-if="articleState === 'error'"
+      variant="error"
+      title="公告加载失败"
+      :description="error"
+    >
       <template #action>
         <el-button type="primary" @click="load(String(route.params.id))">重新加载</el-button>
       </template>
     </EmptyState>
 
+    <EmptyState
+      v-else-if="articleState === 'empty'"
+      variant="no-data"
+      title="公告内容为空"
+      description="这篇公告没有可展示的标题、正文、标签或抽取要素，请返回列表或查看原文。"
+    />
+
     <template v-else-if="article">
+      <p v-if="partialMessage" class="block-stale" role="status" aria-live="polite">
+        {{ partialMessage }}
+      </p>
       <header class="head">
         <h1 class="head__title">{{ article.title }}</h1>
         <div class="head__meta">
@@ -530,10 +817,20 @@ watch(
           <span
             >约 <span class="num">{{ formatNumber(article.content_length) }}</span> 字</span
           >
-          <ScoreBadge :score="article.relevance_score ?? null" label="相关度" />
+          <ScoreBadge
+            :score="resolveValueScore(article)"
+            :band="article.value_band ?? null"
+            label="价值"
+          />
           <ScoreBadge :score="article.category_confidence" label="分类置信度" />
         </div>
         <div class="head__actions">
+          <el-button
+            :loading="articleState === 'refreshing'"
+            @click="load(String(route.params.id))"
+          >
+            刷新详情
+          </el-button>
           <el-button
             class="btn"
             :type="favorited ? 'primary' : 'default'"
@@ -554,7 +851,7 @@ watch(
       <el-card v-if="relevanceSummary" class="card" shadow="never">
         <template #header><span class="card__title">AI 要素摘要</span></template>
         <p class="relevance__text">{{ relevanceSummary }}</p>
-        <p class="card__note">由模型根据正文生成，仅高相关公告展示，请以原文为准。</p>
+        <p class="card__note">由模型根据正文生成，仅高价值公告展示，请以原文为准。</p>
       </el-card>
 
       <el-card v-if="fields.length" class="card" shadow="never">
@@ -585,11 +882,13 @@ watch(
           <div class="card__head">
             <span class="card__title">申报准备清单</span>
             <div v-if="checklist?.items.length" class="card__actions">
-              <el-button @click="checklistOpen = true">弹窗查看</el-button>
+              <el-button class="checklist__trigger" @click="openChecklistDialog($event)">
+                弹窗查看
+              </el-button>
               <el-button
                 v-if="isAdmin"
                 :loading="checklistLoading"
-                @click="generateChecklistAction(true)"
+                @click="generateChecklistAction(true, $event)"
               >
                 重新生成
               </el-button>
@@ -599,7 +898,7 @@ watch(
               <el-button
                 type="primary"
                 :loading="checklistLoading"
-                @click="generateChecklistAction(hasChecklist)"
+                @click="generateChecklistAction(hasChecklist, $event)"
               >
                 {{ checklistLoading ? '生成中…' : hasChecklist ? '重新生成' : '生成申报清单' }}
               </el-button>
@@ -671,7 +970,11 @@ watch(
             link
             type="primary"
             class="toc__item"
-            :class="{ 'toc__item--sub': item.level === 3 }"
+            :class="{
+              'toc__item--sub': item.level === 3,
+              'toc__item--active': activeTocId === item.id,
+            }"
+            :aria-current="activeTocId === item.id ? 'location' : undefined"
             @click="jumpToSection(item.id)"
           >
             {{ item.text }}
@@ -699,8 +1002,9 @@ watch(
             :published-at="item.published_at"
             :published-at-utc="item.published_at_utc"
             :category="item.category"
-            :score="item.relevance_score ?? null"
-            :summary="highRelevanceSummary(item.relevance_score, item.relevance_reason)"
+            :score="resolveValueScore(item)"
+            :value-band="item.value_band ?? null"
+            :summary="highValueSummary(item, item.relevance_reason)"
             :show-more="false"
           />
         </div>
@@ -716,6 +1020,9 @@ watch(
       align-center
       class="checklist-dialog"
       :show-close="false"
+      :trap-focus="true"
+      :close-on-press-escape="true"
+      @closed="onChecklistClosed"
     >
       <template #header>
         <div class="modal__head">
@@ -1229,7 +1536,34 @@ watch(
   color: var(--color-text-secondary);
 }
 
+.toc__item--active {
+  --el-button-text-color: var(--color-primary-active);
+  --el-button-hover-link-text-color: var(--color-primary-active);
+  --el-button-active-color: var(--color-primary-active);
+
+  background: var(--color-primary-bg);
+  border-radius: var(--radius-base);
+  color: var(--color-primary-active);
+  font-weight: var(--font-weight-medium);
+  text-decoration: underline;
+}
+
 /* ── 同分类公告 ───────────────────────────────── */
+.block-refreshing {
+  margin: 0 0 var(--space-3);
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.block-stale {
+  margin: 0 0 var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-base);
+  background: var(--color-warning-bg);
+  color: var(--color-warning);
+  font-size: var(--font-size-sm);
+}
+
 .related {
   margin-top: var(--space-8);
 }
@@ -1342,6 +1676,22 @@ watch(
   .head__actions {
     flex-wrap: wrap;
     gap: var(--space-2);
+  }
+
+  /* 窄屏目录横向滚动，避免长标题把正文挤成细列 */
+  .toc {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .toc__label,
+  .toc__item {
+    flex-shrink: 0;
+  }
+
+  .toc__item {
+    min-height: 32px;
   }
 
   .fields :deep(.el-descriptions__label) {

@@ -25,6 +25,7 @@ describe('searchArticles', () => {
     expect(url.searchParams.get('per_category')).toBe('100')
     expect(url.searchParams.get('include_body')).toBe('false')
     expect(url.searchParams.has('sort')).toBe(false)
+    expect(url.searchParams.has('value_band')).toBe(false)
     expect(url.searchParams.has('min_relevance')).toBe(false)
     expect(url.searchParams.has('published_from')).toBe(false)
     expect(url.searchParams.getAll('source')).toEqual([])
@@ -40,6 +41,7 @@ describe('searchArticles', () => {
       sort: 'published_desc',
       categories: ['project_application'],
       industries: ['next_gen_it'],
+      valueBand: 'high',
       minRelevance: 0.8,
     })
     const url = new URL(lastUrl(spy as never), 'http://localhost')
@@ -47,6 +49,7 @@ describe('searchArticles', () => {
     expect(url.searchParams.get('published_from')).toBe('2026-09-01')
     expect(url.searchParams.get('published_to')).toBe('2026-10-31')
     expect(url.searchParams.get('sort')).toBe('published_desc')
+    expect(url.searchParams.get('value_band')).toBe('high')
     expect(url.searchParams.get('min_relevance')).toBe('0.8')
     expect(url.searchParams.getAll('category')).toEqual(['project_application'])
     expect(url.searchParams.getAll('industry')).toEqual(['next_gen_it'])
@@ -57,6 +60,14 @@ describe('searchArticles', () => {
     await searchArticles('申报', { sources: [] })
     const url = new URL(lastUrl(spy as never), 'http://localhost')
     expect(url.searchParams.has('source')).toBe(false)
+  })
+
+  it('仅高价值筛选只发送 value_band，不再需要 min_relevance', async () => {
+    const spy = vi.spyOn(http, 'get').mockResolvedValue({ data: { groups: [] } })
+    await searchArticles('申报', { valueBand: 'high' })
+    const url = new URL(lastUrl(spy as never), 'http://localhost')
+    expect(url.searchParams.get('value_band')).toBe('high')
+    expect(url.searchParams.has('min_relevance')).toBe(false)
   })
 })
 
@@ -93,7 +104,7 @@ describe('listArticles', () => {
         total: 143,
         limit: 50,
         offset: 50,
-        sort: 'relevance_score_desc',
+        sort: 'value_score_desc',
         undated_excluded: 2,
       },
     })
@@ -103,7 +114,8 @@ describe('listArticles', () => {
       industry: 'new_materials',
       publishedFrom: '2026-08-01',
       publishedTo: '2026-11-30',
-      sort: 'relevance_score_desc',
+      sort: 'value_score_desc',
+      valueBand: 'high',
       minRelevance: 0.8,
       limit: 50,
       offset: 50,
@@ -114,10 +126,27 @@ describe('listArticles', () => {
     expect(url.searchParams.get('industry')).toBe('new_materials')
     expect(url.searchParams.get('published_from')).toBe('2026-08-01')
     expect(url.searchParams.get('published_to')).toBe('2026-11-30')
-    expect(url.searchParams.get('sort')).toBe('relevance_score_desc')
+    expect(url.searchParams.get('sort')).toBe('value_score_desc')
+    expect(url.searchParams.get('value_band')).toBe('high')
     expect(url.searchParams.get('min_relevance')).toBe('0.8')
     expect(page.total).toBe(143)
     expect(page.undatedExcluded).toBe(2)
-    expect(page.sort).toBe('relevance_score_desc')
+    expect(page.sort).toBe('value_score_desc')
+  })
+
+  it('旧排序键 relevance_score_* 仍透传，保持后端兼容', async () => {
+    const spy = vi.spyOn(http, 'get').mockResolvedValue({
+      data: [],
+      meta: {
+        total: 0,
+        limit: 20,
+        offset: 0,
+        sort: 'relevance_score_asc',
+        undated_excluded: 0,
+      },
+    })
+    await listArticles({ sort: 'relevance_score_asc' })
+    const url = new URL(lastUrl(spy as never), 'http://localhost')
+    expect(url.searchParams.get('sort')).toBe('relevance_score_asc')
   })
 })

@@ -64,9 +64,10 @@ beforeEach(() => {
 })
 
 describe('ScoreBadge', () => {
-  it('按 0-1 分数换算百分制并给出分级样式', () => {
+  it('按 0-1 分数换算百分制并给出分级样式，默认文案为「价值」', () => {
     const high = mount(ScoreBadge, { props: { score: 0.92 } })
-    expect(high.text()).toContain('相关度')
+    expect(high.text()).toContain('价值')
+    expect(high.text()).not.toContain('相关度')
     expect(high.text()).toContain('92')
     expect(high.classes()).toContain('score--high')
 
@@ -76,6 +77,17 @@ describe('ScoreBadge', () => {
 
     const low = mount(ScoreBadge, { props: { score: 0.31 } })
     expect(low.classes()).toContain('score--low')
+  })
+
+  it('传入 value_band 时配色与档位文案优先按服务端档位，而非分数阈值', () => {
+    const bandedMid = mount(ScoreBadge, { props: { score: 0.95, band: 'medium' } })
+    expect(bandedMid.classes()).toContain('score--medium')
+    expect(bandedMid.text()).toContain('95')
+    expect(bandedMid.attributes('title')).toContain('中')
+
+    const bandedHigh = mount(ScoreBadge, { props: { score: 0.2, band: 'high' } })
+    expect(bandedHigh.classes()).toContain('score--high')
+    expect(bandedHigh.attributes('title')).toContain('高')
   })
 
   it('分数为空时不渲染', () => {
@@ -181,6 +193,31 @@ describe('AppPager', () => {
     expect(wrapper.emitted('update:pageSize')?.[0]).toEqual([20])
     expect(wrapper.text()).toContain('42')
   })
+
+  it('缺失 total_scope 不宣称精确共 N 条；lower_bound + has_more 允许额外一页', async () => {
+    const missing = mount(AppPager, {
+      props: { page: 1, totalPages: 3, pageSize: 10, total: 42 },
+    })
+    expect(missing.text()).toContain('至少 42 条（总数未确认）')
+    expect(missing.text()).not.toContain('共 42 条')
+
+    const lower = mount(AppPager, {
+      props: {
+        page: 1,
+        totalPages: 2,
+        pageSize: 10,
+        total: 20,
+        totalScope: 'lower_bound',
+        hasMore: true,
+      },
+    })
+    expect(lower.find('.pager__summary').text()).toContain('第 1 / 3 页')
+    expect(lower.text()).toContain('至少 20 条')
+    expect(lower.text()).not.toContain('共 20 条')
+    expect(lower.findAll('.el-pager li')).toHaveLength(3)
+    await lower.findAll('.el-pager li')[2]!.trigger('click')
+    expect(lower.emitted('update:page')?.[0]).toEqual([3])
+  })
 })
 
 describe('ArticleCard', () => {
@@ -202,7 +239,7 @@ describe('ArticleCard', () => {
     expect(wrapper.emitted('click')?.[0]).toEqual(['a1'])
   })
 
-  it('高相关度才显示关键要素摘要', async () => {
+  it('高价值才显示关键要素摘要', async () => {
     const high = await mountWithRouter(ArticleCard, {
       ...base,
       score: 0.9,
@@ -221,6 +258,29 @@ describe('ArticleCard', () => {
     })
     expect(low.wrapper.text()).not.toContain('截止 2026-11-30')
     expect(low.wrapper.text()).not.toContain('要素摘要')
+  })
+
+  it('高价值判断优先 value_band，缺失时回退显示分 ≥80', async () => {
+    const bandHigh = await mountWithRouter(ArticleCard, {
+      ...base,
+      score: 0.3,
+      valueBand: 'high',
+      highlights: ['截止 2026-11-30'],
+      summary: '高价值档位公告的摘要。',
+    })
+    expect(bandHigh.wrapper.text()).toContain('要素摘要')
+    expect(bandHigh.wrapper.text()).toContain('截止 2026-11-30')
+    expect(bandHigh.wrapper.text()).toContain('价值')
+
+    const bandMedium = await mountWithRouter(ArticleCard, {
+      ...base,
+      score: 0.95,
+      valueBand: 'medium',
+      highlights: ['截止 2026-11-30'],
+      summary: '中档位公告的摘要。',
+    })
+    expect(bandMedium.wrapper.text()).not.toContain('要素摘要')
+    expect(bandMedium.wrapper.text()).not.toContain('截止 2026-11-30')
   })
 })
 
@@ -545,5 +605,138 @@ describe('AppNav', () => {
     await flushPromises()
     expect(wrapper.find('.nav__badge').exists()).toBe(false)
     expect(wrapper.find('.nav__bell-panel').exists()).toBe(false)
+  })
+})
+
+describe('AppNav 通知轮询生命周期与弱网', () => {
+  const baseItem: NotificationItem = {
+    id: 1,
+    article_id: 'a1',
+    kind: 'project_application',
+    title: '新增项目申报公告',
+    message: '通知一',
+    created_at: '2026-11-14T10:00:00Z',
+    read_at: null,
+    read: false,
+    url: null,
+    source: null,
+    category: null,
+    published_at: '2026-11-14 09:00:00',
+  }
+
+  it('卸载时中止在途通知请求，迟到响应不写入状态', async () => {
+    let resolvePending: (value: {
+      items: NotificationItem[]
+      total: number
+      unread: number
+    }) => void = () => {}
+    let capturedSignal: AbortSignal | undefined
+    notificationsApi.listNotifications.mockImplementationOnce(
+      (_limit?: number, options?: { signal?: AbortSignal }) => {
+        capturedSignal = options?.signal
+        return new Promise((resolve) => {
+          resolvePending = resolve
+        })
+      },
+    )
+    const { wrapper } = await mountWithRouter(AppNav)
+    expect(capturedSignal).toBeInstanceOf(AbortSignal)
+    expect(capturedSignal?.aborted).toBe(false)
+    wrapper.unmount()
+    expect(capturedSignal?.aborted).toBe(true)
+    resolvePending({ items: [baseItem], total: 1, unread: 1 })
+    await flushPromises()
+  })
+
+  it('通知拉取失败保留上一次成功的数据，不打扰用户', async () => {
+    notificationsApi.listNotifications.mockResolvedValueOnce({
+      items: [baseItem],
+      total: 1,
+      unread: 1,
+    })
+    const { wrapper } = await mountWithRouter(AppNav)
+    await flushPromises()
+    expect(wrapper.find('.nav__badge').text()).toBe('1')
+    notificationsApi.listNotifications.mockRejectedValueOnce(new Error('后端暂时不可用'))
+    await wrapper.find('.nav__bell-btn').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.nav__badge').text()).toBe('1')
+    expect(wrapper.find('.nav__bell-panel').text()).toContain('通知一')
+  })
+
+  it('页面隐藏时中止在途请求并跳过轮询；恢复可见立即刷新', async () => {
+    let resolvePending: (value: {
+      items: NotificationItem[]
+      total: number
+      unread: number
+    }) => void = () => {}
+    let capturedSignal: AbortSignal | undefined
+    const { wrapper } = await mountWithRouter(AppNav)
+    await flushPromises()
+    expect(notificationsApi.listNotifications).toHaveBeenCalledTimes(1)
+    notificationsApi.listNotifications.mockImplementationOnce(
+      (_limit?: number, options?: { signal?: AbortSignal }) => {
+        capturedSignal = options?.signal
+        return new Promise((resolve) => {
+          resolvePending = resolve
+        })
+      },
+    )
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+    document.dispatchEvent(new Event('visibilitychange'))
+    // 隐藏后点击铃铛：请求在途，随后再次隐藏会取消它
+    await wrapper.find('.nav__bell-btn').trigger('click')
+    expect(capturedSignal).toBeInstanceOf(AbortSignal)
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(capturedSignal?.aborted).toBe(true)
+    resolvePending({ items: [], total: 0, unread: 0 })
+    await flushPromises()
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(notificationsApi.listNotifications.mock.calls.length).toBeGreaterThanOrEqual(3)
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+    wrapper.unmount()
+  })
+
+  it('切换账号中止旧账号在途通知请求并清空角标', async () => {
+    localStorage.setItem(
+      'insight-web.auth.user',
+      JSON.stringify({
+        id: 1,
+        username: 'alice',
+        display_name: 'Alice',
+        department: '',
+        role: 'user',
+        status: 'active',
+        must_change_password: false,
+        last_login_at: null,
+        created_at: '',
+        updated_at: '',
+        is_admin: false,
+      }),
+    )
+    let resolvePending: (value: {
+      items: NotificationItem[]
+      total: number
+      unread: number
+    }) => void = () => {}
+    let capturedSignal: AbortSignal | undefined
+    notificationsApi.listNotifications.mockImplementationOnce(
+      (_limit?: number, options?: { signal?: AbortSignal }) => {
+        capturedSignal = options?.signal
+        return new Promise((resolve) => {
+          resolvePending = resolve
+        })
+      },
+    )
+    const { wrapper } = await mountWithRouter(AppNav)
+    const auth = useAuthStore()
+    auth.clearSession()
+    await flushPromises()
+    expect(capturedSignal?.aborted).toBe(true)
+    resolvePending({ items: [baseItem], total: 1, unread: 1 })
+    await flushPromises()
+    expect(wrapper.find('.nav__badge').exists()).toBe(false)
   })
 })

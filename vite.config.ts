@@ -56,12 +56,21 @@ export default defineConfig(({ mode }) => {
           // Vite 8 底层是 Rolldown，manualChunks 只支持函数形式。
           // 把体积大的第三方库单独拆包，利用浏览器缓存。
           manualChunks(id: string) {
-            if (id.includes('node_modules')) {
-              if (id.includes('element-plus') || id.includes('@element-plus')) return 'element-plus'
-              if (id.includes('axios')) return 'axios'
-              if (id.includes('vue') || id.includes('pinia')) return 'vue'
-              return 'vendor'
+            if (!/[\\/]node_modules[\\/]/.test(id)) return undefined
+            // WP7：Element Plus 不再强制合并成一个全量 chunk。按需解析器已按路由引入组件，
+            // 交给构建器把「多路由共用」的少量组件留在共享 chunk、其余随路由 chunk 按需加载，
+            // 避免登录/首页预载管理台与详情页才用到的组件和样式。
+            // 仅把首屏之外的大依赖各自成块，防止 echarts 与 markdown-it 合并后互相拖累：
+            if (/[\\/]node_modules[\\/](echarts|zrender)[\\/]/.test(id)) return 'echarts'
+            if (
+              /[\\/]node_modules[\\/](markdown-it|linkify-it|mdurl|uc\.micro|punycode)[\\/]/.test(
+                id,
+              )
+            ) {
+              return 'markdown-it'
             }
+            if (/[\\/]node_modules[\\/]axios[\\/]/.test(id)) return 'axios'
+            if (/[\\/]node_modules[\\/](vue|@vue|pinia|vue-router)[\\/]/.test(id)) return 'vue'
             return undefined
           },
         },

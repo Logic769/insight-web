@@ -36,7 +36,7 @@ describe('listIndustries', () => {
     await expect(listIndustries()).resolves.toEqual(ITEMS)
     await expect(listIndustries()).resolves.toEqual(ITEMS)
     expect(spy).toHaveBeenCalledTimes(1)
-    expect(spy).toHaveBeenCalledWith('/v1/industries')
+    expect(spy).toHaveBeenCalledWith('/v1/industries', { signal: expect.any(AbortSignal) })
   })
 
   it('force=true 绕过缓存重新取数', async () => {
@@ -85,6 +85,56 @@ describe('listIndustries', () => {
     await oldCall
     // 缓存里必须是最新一代的结果，而不是迟到的旧响应
     await expect(listIndustries()).resolves.toEqual(fresh)
+    expect(spy).toHaveBeenCalledTimes(2)
+  })
+
+  it('M-1：首个调用者取消不影响第二个调用者，也不中止共享底层请求', async () => {
+    let resolveFetch!: (value: { data: IndustryStat[] }) => void
+    let underlyingSignal: AbortSignal | undefined
+    const spy = vi.spyOn(http, 'get').mockImplementation(((
+      _path: string,
+      options?: { signal?: AbortSignal },
+    ) => {
+      underlyingSignal = options?.signal
+      return new Promise((resolve) => {
+        resolveFetch = resolve
+      })
+    }) as never)
+    const c1 = new AbortController()
+    const c2 = new AbortController()
+    const p1 = listIndustries(false, { signal: c1.signal })
+    const p2 = listIndustries(false, { signal: c2.signal })
+    expect(spy).toHaveBeenCalledTimes(1)
+    c1.abort()
+    await expect(p1).rejects.toMatchObject({ status: 0, machineCode: 'canceled' })
+    expect(underlyingSignal?.aborted).toBe(false)
+    resolveFetch({ data: ITEMS })
+    await expect(p2).resolves.toEqual(ITEMS)
+    expect(underlyingSignal?.aborted).toBe(false)
+    await expect(listIndustries()).resolves.toEqual(ITEMS)
+    expect(spy).toHaveBeenCalledTimes(1)
+  })
+
+  it('M-1：所有调用者都取消时才中止共享底层请求，随后可重新发起', async () => {
+    let underlyingSignal: AbortSignal | undefined
+    const spy = vi
+      .spyOn(http, 'get')
+      .mockImplementationOnce(((_path: string, options?: { signal?: AbortSignal }) => {
+        underlyingSignal = options?.signal
+        return new Promise(() => {})
+      }) as never)
+      .mockResolvedValueOnce({ data: ITEMS })
+    const c1 = new AbortController()
+    const c2 = new AbortController()
+    const p1 = listIndustries(false, { signal: c1.signal })
+    const p2 = listIndustries(false, { signal: c2.signal })
+    c1.abort()
+    await expect(p1).rejects.toMatchObject({ machineCode: 'canceled' })
+    expect(underlyingSignal?.aborted).toBe(false)
+    c2.abort()
+    await expect(p2).rejects.toMatchObject({ machineCode: 'canceled' })
+    expect(underlyingSignal?.aborted).toBe(true)
+    await expect(listIndustries()).resolves.toEqual(ITEMS)
     expect(spy).toHaveBeenCalledTimes(2)
   })
 })

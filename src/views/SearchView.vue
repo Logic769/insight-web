@@ -2,11 +2,12 @@
 /**
  * 信息检索页。
  * 对照规范 2.2.1（二）模块五：搜索框与清除、历史搜索（≤10）、高级搜索面板、
- * 结果列表（相关度高亮 + 评分）、搜索建议（≤8）、空状态与热词、搜索结果统计
+ * 结果列表（关键词高亮 + 价值评分）、搜索建议（≤8）、空状态与热词、搜索结果统计
  * （共 X 条 / 用时 Y 毫秒）、每页条数 10/20/50 切换。
  *
  * 排序完全由后端决定（查询相关度 score = 0.7 标签 + 0.2 标题 + 0.1 正文），前端不再排序；
- * 卡片评分与「仅看高相关度」使用文章级语义相关度 relevance_score，两者口径不同，别混。
+ * 卡片评分与「仅看高价值」使用服务端 value_score/value_band（缺失回退 relevance_score），
+ * 与查询相关度口径不同，别混。
  * 时间范围、发布单位与行业领域同样交给后端过滤。两处口径不同，别混：
  * - 日期过滤按**卡片上显示的那一天**（站点墙钟 published_at 的日期前缀，后端 _DAY_EXPR）
  * - 排序按**真实时刻** published_at_utc（混时区站点才不会按墙钟排错）
@@ -34,14 +35,18 @@ import { CATEGORY_ORDER, categoryName } from '@/constants/categories'
 import { sourceName } from '@/constants/sources'
 import { listTags, tagName, type TagDef } from '@/api/tags'
 import { readJson, writeJson } from '@/utils/storage'
-import { STORAGE_KEYS } from '@/utils/storageKeys'
+import { STORAGE_KEYS, searchHistoryKey } from '@/utils/storageKeys'
+import { isCanceledError } from '@/api/http'
+import {
+  forbiddenHint,
+  forbiddenMessage,
+  forbiddenStatusOf,
+  type PageState,
+} from '@/utils/pageState'
 import { isRangeInverted, isYmd, resolveRange, type TimeRange } from '@/utils/dateRange'
 import { isImeConfirming } from '@/utils/ime'
-import {
-  HIGH_RELEVANCE_FILTER_SCORE,
-  highRelevanceSummary,
-  isHighRelevance,
-} from '@/utils/relevance'
+import { highValueSummary, isHighValue, resolveValueScore, type ValueBand } from '@/utils/relevance'
+import { isMissingTotalScope, normalizeTotalScope } from '@/utils/pagination'
 
 interface CardItem {
   article_id: string
@@ -51,9 +56,11 @@ interface CardItem {
   published_at_utc: string | null
   category: string | null
   industry: string | null
-  /** 文章级语义相关度（0-1） */
+  /** 文章价值分（0-1，优先 value_score，缺失回退 relevance_score） */
   score: number | null
-  /** 高相关时展示的 AI 要素摘要 */
+  /** 服务端价值档位，优先用于高价值判断与配色 */
+  valueBand: ValueBand | null
+  /** 高价值时展示的 AI 要素摘要 */
   summary: string
   matchedTerms: string[]
 }
@@ -88,6 +95,9 @@ const SORT_OPTIONS: { value: SearchSort; label: string }[] = [
 const route = useRoute()
 const router = useRouter()
 const latest = useLatestRequest()
+/** 当前检索/浏览请求的中止器：切换关键词、筛选或卸载时取消在途请求 */
+let requestController: AbortController | null = null
+let metaController: AbortController | null = null
 
 const keyword = ref('')
 const submitted = ref('')
@@ -110,16 +120,23 @@ const page = ref(1)
 /** 规范模块三：默认每页 10 条，可切 10/20/50 */
 const pageSize = ref(10)
 /** 历史搜索（最多 10 条，规范模块五（1））；localStorage 可能被写成 null/对象，只接受字符串数组 */
+/** 搜索历史按当前登录用户 id 命名空间隔离（直接读持久化会话快照，避免耦合 Pinia） */
+function currentHistoryKey(): string {
+  const user = readJson<{ id?: unknown } | null>(STORAGE_KEYS.AUTH_USER, null)
+  const id = user && (typeof user.id === 'number' || typeof user.id === 'string') ? user.id : null
+  return searchHistoryKey(id)
+}
+
 function readSearchHistory(): string[] {
-  const raw = readJson<unknown>(STORAGE_KEYS.SEARCH_HISTORY, [])
+  const raw = readJson<unknown>(currentHistoryKey(), [])
   if (!Array.isArray(raw)) return []
   return raw.filter((item): item is string => typeof item === 'string' && item !== '').slice(0, 10)
 }
 const searchHistory = ref<string[]>(readSearchHistory())
 /** 本次检索耗时（毫秒），规范模块五（6）要求展示 */
 const elapsedMs = ref<number | null>(null)
-/** 高级搜索里的「仅看高相关度」：按文章级语义相关度过滤，并下推 min_relevance 给后端 */
-const highRelevanceOnly = ref(false)
+/** 高级搜索里的「仅看高价值」：下推 value_band=high 给后端，并优先按服务端档位过滤 */
+const highValueOnly = ref(false)
 const suggestOpen = ref(false)
 /** 键盘高亮的下标，-1 表示没有选中建议 */
 const suggestIndex = ref(-1)
@@ -184,17 +201,20 @@ const allSearchItems = computed<CardItem[]>(() => {
       published_at_utc: item.published_at_utc,
       category: item.category,
       industry: item.industry,
-      score: item.relevance_score ?? null,
-      summary: highRelevanceSummary(item.relevance_score, item.relevance_reason),
+      score: resolveValueScore(item),
+      valueBand: item.value_band ?? null,
+      summary: highValueSummary(item, item.relevance_reason),
       matchedTerms: item.relevance.matched_terms,
     })),
   )
 })
 
-/** 高级搜索的「仅看高相关度」：按文章级语义相关度过滤，只有检索模式有该开关 */
+/** 高级搜索的「仅看高价值」：优先按服务端 value_band=high，缺失时回退显示分 ≥80；只有检索模式有该开关 */
 const visibleSearchItems = computed<CardItem[]>(() =>
-  highRelevanceOnly.value
-    ? allSearchItems.value.filter((item) => isHighRelevance(item.score))
+  highValueOnly.value
+    ? allSearchItems.value.filter((item) =>
+        isHighValue({ value_score: item.score, value_band: item.valueBand }),
+      )
     : allSearchItems.value,
 )
 
@@ -243,10 +263,102 @@ const activeFilterCount = computed(() => {
   if (selectedIndustry.value) count += 1
   // 浏览模式（无关键词）下这个开关是禁用的，URL 里带 high=1 也不该计进角标，
   // 否则出现「角标 1、但面板里没有任何可取消的项」
-  if (highRelevanceOnly.value && submitted.value) count += 1
+  if (highValueOnly.value && submitted.value) count += 1
   if (effectiveSort.value !== 'relevance') count += 1
   return count
 })
+
+/** 实际检索模式：旧后端不带 mode 时按 keyword 处理 */
+const payloadMode = computed(() => payload.value?.mode ?? 'keyword')
+/** 候选集是否被截断：此时 total 只是下界，不能展示成精确总数 */
+const isTruncated = computed(() => payload.value?.truncated === true)
+const semanticCandidatesTruncated = computed(
+  () =>
+    payload.value?.semantic_candidates_truncated === true ||
+    payload.value?.semantic?.candidates_truncated === true,
+)
+const keywordCandidatesTruncated = computed(
+  () => payload.value?.semantic?.keyword_truncated === true,
+)
+const totalScope = computed(() => normalizeTotalScope(payload.value?.total_scope))
+const totalScopeMissing = computed(() => isMissingTotalScope(payload.value?.total_scope))
+const isLowerBoundTotal = computed(() => totalScope.value !== 'exact' || isTruncated.value)
+const truncatedNoteText = computed(() => {
+  if (!payload.value) return ''
+  const notes: string[] = []
+  const mode = payloadMode.value
+  if (mode === 'keyword') {
+    if (isTruncated.value) {
+      notes.push('候选集已打满 2000 条，结果可能不完整')
+    }
+  } else if (mode === 'semantic') {
+    if (
+      semanticCandidatesTruncated.value ||
+      (isTruncated.value && payload.value.semantic_candidates_truncated === undefined)
+    ) {
+      notes.push('部分类别语义候选超过上限，结果可能不完整')
+    } else if (isTruncated.value) {
+      notes.push('语义检索结果可能不完整')
+    }
+    if (payload.value.semantic?.keyword_complement_truncated === true) {
+      notes.push('关键词补集已达上限，结果可能不完整')
+    }
+  } else if (mode === 'hybrid') {
+    if (semanticCandidatesTruncated.value && keywordCandidatesTruncated.value) {
+      notes.push('语义候选与关键词候选已达上限，结果可能不完整')
+    } else if (semanticCandidatesTruncated.value) {
+      notes.push('部分类别语义候选超过上限，结果可能不完整')
+    } else if (keywordCandidatesTruncated.value) {
+      notes.push('关键词候选已达上限，结果可能不完整')
+    } else if (isTruncated.value) {
+      notes.push('语义与关键词候选已达上限，结果可能不完整')
+    }
+  } else if (isTruncated.value) {
+    notes.push('结果可能不完整')
+  }
+  return notes.length ? '；' + notes.join('；') : ''
+})
+const semanticFallbackNote = computed(() => {
+  const p = payload.value
+  if (!p) return ''
+  const fallback =
+    p.semantic_status === 'fallback' ||
+    Boolean(p.fallback_reason) ||
+    Boolean(p.semantic?.fallback_reason)
+  if (!fallback) return ''
+  const message = p.fallback_message || p.semantic?.fallback_message
+  return message ? '；' + message : '；语义检索不可用，已回退关键词检索'
+})
+const embeddingUpdatingNote = computed(() => {
+  const p = payload.value
+  if (!p) return ''
+  if (payloadMode.value !== 'semantic' && payloadMode.value !== 'hybrid') return ''
+  if (
+    p.embedding_coverage?.index_state === 'updating' ||
+    (p.embedding_coverage?.missing ?? 0) > 0
+  ) {
+    return '；语义索引更新中，部分文章暂未纳入语义结果'
+  }
+  return ''
+})
+
+/** 结构化权限态（仅按 HttpError.status 401/403，不靠后端文案推断） */
+const forbiddenStatus = ref<401 | 403 | 0>(0)
+/** 同一查询上下文内刷新（筛选/翻页/排序变化）时保留旧结果并标记 refreshing */
+const refreshing = ref(false)
+const searchState = computed<PageState>(() => {
+  if (forbiddenStatus.value) return 'forbidden'
+  if (loading.value) return refreshing.value ? 'refreshing' : 'initialLoading'
+  if (error.value) return 'error'
+  if (!submitted.value && !browseCategory.value) return 'empty'
+  if (!cards.value.length) return 'empty'
+  if (isLowerBoundTotal.value || loadedCount.value < totalCount.value) return 'partial'
+  return 'loaded'
+})
+
+function goLogin(): void {
+  void router.push({ path: '/login', query: { redirect: route.fullPath } }).catch(() => undefined)
+}
 
 const statusText = computed(() => {
   if (loading.value) return '正在检索…'
@@ -267,10 +379,8 @@ const statusText = computed(() => {
     // 分页只能按 loadedCount 计算，状态行必须把「已加载多少」说清楚。
     const partial =
       loadedCount.value < totalCount.value
-        ? highRelevanceOnly.value
-          ? '，当前已加载 ' +
-            loadedCount.value +
-            ' 条文章相关度 ≥ 80 分的结果（分页按已加载条数计算）'
+        ? highValueOnly.value
+          ? '，当前已加载 ' + loadedCount.value + ' 条高价值结果（分页按已加载条数计算）'
           : '，当前展示前 ' + loadedCount.value + ' 条'
         : ''
     // 带了时间条件时，可能有命中关键词但两个时间列都判不出日期的条目被排除；
@@ -279,15 +389,18 @@ const statusText = computed(() => {
       (payload.value?.undated_excluded ?? 0) > 0
         ? '（另有 ' + payload.value!.undated_excluded + ' 篇无发布时间未计入）'
         : ''
-    const truncatedNote = payload.value?.truncated ? '；候选集已打满 2000 条，结果可能不完整' : ''
+    const truncatedNote =
+      truncatedNoteText.value + semanticFallbackNote.value + embeddingUpdatingNote.value
     const cost = elapsedMs.value === null ? '' : '，用时 ' + elapsedMs.value + ' 毫秒'
-    // 开启「仅看高相关度」且所有命中都已加载时，total 就是过滤后的条数；
-    // 若 total > loadedCount（per_category 截断或旧后端忽略 min_relevance），
-    // 改用通用「结果」措辞，再由 partial 说明实际加载的高相关条数。
+    // 开启「仅看高价值」且所有命中都已加载时，total 就是过滤后的条数；
+    // 若 total > loadedCount（per_category 截断或旧后端忽略 value_band），
+    // 改用通用「结果」措辞，再由 partial 说明实际加载的高价值条数。
+    const foundPrefix = isLowerBoundTotal.value ? '共找到至少 ' : '共找到 '
+    const scopeNote = totalScopeMissing.value ? '（总数未确认）' : ''
     const resultText =
-      highRelevanceOnly.value && loadedCount.value >= totalCount.value
-        ? '共找到 ' + totalCount.value + ' 条文章相关度 ≥ 80 分的结果'
-        : '共找到 ' + totalCount.value + ' 条结果'
+      highValueOnly.value && loadedCount.value >= totalCount.value
+        ? foundPrefix + totalCount.value + ' 条高价值结果' + scopeNote
+        : foundPrefix + totalCount.value + ' 条结果' + scopeNote
     return (
       '关键词「' +
       submitted.value +
@@ -337,12 +450,12 @@ const suggestions = computed(() => {
 function rememberSearch(word: string): void {
   const next = [word, ...searchHistory.value.filter((item) => item !== word)].slice(0, 10)
   searchHistory.value = next
-  writeJson(STORAGE_KEYS.SEARCH_HISTORY, next)
+  writeJson(currentHistoryKey(), next)
 }
 
 function clearHistory(): void {
   searchHistory.value = []
-  writeJson(STORAGE_KEYS.SEARCH_HISTORY, [])
+  writeJson(currentHistoryKey(), [])
 }
 
 function pickSuggestion(word: string): void {
@@ -523,9 +636,9 @@ function currentState(): RouteState {
     from: timeRange.value === 'all' ? '' : range.from,
     to: timeRange.value === 'all' ? '' : range.to,
     // 写进 URL 的是「实际生效的排序」：浏览模式下 relevance 会降级成最新发布，
-    // 若把用户点过的 relevance 写进去，刷新后 chip 又变回「相关度优先」而数据没变。
+    // 若把用户点过的 relevance 写进去，刷新后 chip 又变回「关键词相关度优先」而数据没变。
     sort: effectiveSort.value,
-    high: highRelevanceOnly.value,
+    high: highValueOnly.value,
     page: page.value,
     size: pageSize.value,
     range: timeRange.value,
@@ -543,13 +656,25 @@ function syncAndRun(): void {
   void run()
 }
 
+/** 同一查询上下文键：关键词/浏览大类相同视为同一上下文，筛选/翻页刷新保留旧结果 */
+const searchScopeKey = computed(() =>
+  JSON.stringify({ q: submitted.value, browse: browseCategory.value }),
+)
+let lastLoadedScope = ''
+
 async function run(): Promise<void> {
+  requestController?.abort()
+  const controller = new AbortController()
+  requestController = controller
   const requestId = latest.next()
   // 自定义区间倒置：后端会返回空集，用户会误以为真的没数据；不发请求，由状态行提示接管。
   // 放在这里而不是只在日期变更时拦：改其它筛选/排序同样会走到 run()。
   if (rangeInvalid.value) {
+    requestController = null
     loading.value = false
     error.value = ''
+    forbiddenStatus.value = 0
+    refreshing.value = false
     payload.value = null
     elapsedMs.value = null
     browseItems.value = []
@@ -557,8 +682,12 @@ async function run(): Promise<void> {
     browseUndated.value = 0
     return
   }
+  const scope = searchScopeKey.value
+  refreshing.value =
+    scope === lastLoadedScope && Boolean(payload.value || browseItems.value.length > 0)
   loading.value = true
   error.value = ''
+  forbiddenStatus.value = 0
   try {
     const range = timeRange.value === 'all' ? { from: '', to: '' } : activeRange.value
     if (submitted.value) {
@@ -570,10 +699,14 @@ async function run(): Promise<void> {
         industries: selectedIndustry.value ? [selectedIndustry.value] : [],
         publishedFrom: range.from || undefined,
         publishedTo: range.to || undefined,
-        minRelevance: highRelevanceOnly.value ? HIGH_RELEVANCE_FILTER_SCORE : undefined,
+        valueBand: highValueOnly.value ? 'high' : undefined,
         sort: effectiveSort.value,
+        signal: controller.signal,
       })
       if (!latest.isCurrent(requestId)) return
+      lastLoadedScope = scope
+      refreshing.value = false
+      forbiddenStatus.value = 0
       payload.value = result
       elapsedMs.value = Math.round(performance.now() - startedAt)
       rememberSearch(submitted.value)
@@ -593,8 +726,12 @@ async function run(): Promise<void> {
         sort: effectiveBrowseSort.value,
         limit: pageSize.value,
         offset: (page.value - 1) * pageSize.value,
+        signal: controller.signal,
       })
       if (!latest.isCurrent(requestId)) return
+      lastLoadedScope = scope
+      refreshing.value = false
+      forbiddenStatus.value = 0
       browseItems.value = result.items.map((item) => ({
         article_id: item.article_id,
         title: item.title,
@@ -603,9 +740,10 @@ async function run(): Promise<void> {
         published_at_utc: item.published_at_utc,
         category: item.category,
         industry: item.industry,
-        // 浏览模式也展示文章级语义相关度，分类置信度不冒充评分
-        score: item.relevance_score ?? null,
-        summary: highRelevanceSummary(item.relevance_score, item.relevance_reason),
+        // 浏览模式也展示文章价值分，分类置信度不冒充评分；缺失回退 relevance_score
+        score: resolveValueScore(item),
+        valueBand: item.value_band ?? null,
+        summary: highValueSummary(item, item.relevance_reason),
         matchedTerms: [],
       }))
       browseTotal.value = result.total
@@ -625,6 +763,9 @@ async function run(): Promise<void> {
         return
       }
     } else {
+      lastLoadedScope = ''
+      refreshing.value = false
+      forbiddenStatus.value = 0
       payload.value = null
       elapsedMs.value = null
       browseItems.value = []
@@ -633,7 +774,21 @@ async function run(): Promise<void> {
     }
   } catch (err) {
     if (!latest.isCurrent(requestId)) return
-    error.value = err instanceof Error ? err.message : '检索失败，请稍后再试'
+    if (controller.signal.aborted || isCanceledError(err)) return
+    const status = forbiddenStatusOf(err)
+    forbiddenStatus.value = status
+    refreshing.value = false
+    error.value = status
+      ? forbiddenMessage(status, '检索')
+      : err instanceof Error
+        ? err.message
+        : '检索失败，请稍后再试'
+    // 失败时清掉上一轮结果，避免错误态与旧卡片/旧分页并存误导用户
+    payload.value = null
+    browseItems.value = []
+    browseTotal.value = 0
+    browseUndated.value = 0
+    elapsedMs.value = null
   } finally {
     if (latest.isCurrent(requestId)) loading.value = false
   }
@@ -665,9 +820,9 @@ function applyFromRoute(): void {
   selectedIndustry.value = state.industry
   sort.value = state.sort
   timeRange.value = state.range
-  // 无关键词时「仅看高相关度」是禁用的（score 只有检索结果才有），URL 里残留的
+  // 无关键词时「仅看高价值」是禁用的（评分只有检索结果才有），URL 里残留的
   // high=1 必须在这里丢掉，否则复选框选中且不可点，用户无法取消。
-  highRelevanceOnly.value = state.high && state.q !== ''
+  highValueOnly.value = state.high && state.q !== ''
   if (state.range === 'all') {
     customFrom.value = ''
     customTo.value = ''
@@ -687,6 +842,8 @@ function applyFromRoute(): void {
     latest.next()
     loading.value = false
     error.value = ''
+    forbiddenStatus.value = 0
+    refreshing.value = false
     payload.value = null
     browseItems.value = []
     browseTotal.value = 0
@@ -726,8 +883,8 @@ function submit(): void {
   suggestIndex.value = -1
   categoryHint.value = ''
   if (!q) {
-    // 无关键词时「仅看高相关度」不可用，必须复位，否则复选框会变成「勾选且禁用」
-    highRelevanceOnly.value = false
+    // 无关键词时「仅看高价值」不可用，必须复位，否则复选框会变成「勾选且禁用」
+    highValueOnly.value = false
     convergeBrowseCategories()
   }
   page.value = 1
@@ -818,7 +975,7 @@ function resetFilters(): void {
   customFrom.value = ''
   customTo.value = ''
   sort.value = 'relevance'
-  highRelevanceOnly.value = false
+  highValueOnly.value = false
   categoryHint.value = ''
   page.value = 1
   syncAndRun()
@@ -835,6 +992,9 @@ function clearCategory(): void {
 function clear(): void {
   latest.next()
   loading.value = false
+  forbiddenStatus.value = 0
+  refreshing.value = false
+  lastLoadedScope = ''
   keyword.value = ''
   submitted.value = ''
   payload.value = null
@@ -845,7 +1005,7 @@ function clear(): void {
   error.value = ''
   categoryHint.value = ''
   // high 依赖关键词，清空关键词后必须一并清掉；否则落到浏览模式会出现「勾选且禁用」的自相矛盾状态
-  highRelevanceOnly.value = false
+  highValueOnly.value = false
   convergeBrowseCategories()
   page.value = 1
   syncAndRun()
@@ -879,13 +1039,18 @@ function changePageSize(size: number): void {
   applyPaging()
 }
 
-// 不要在这里 watch(highRelevanceOnly) 重置页码：从 URL 还原状态（applyFromRoute）
-// 时给 highRelevanceOnly 赋值会触发该 watch，把刚还原好的 page 又打回 1，而 URL
+// 不要在这里 watch(highValueOnly) 重置页码：从 URL 还原状态（applyFromRoute）
+// 时给 highValueOnly 赋值会触发该 watch，把刚还原好的 page 又打回 1，而 URL
 // 里还是旧页码 —— 直达 /search?q=x&high=1&page=2 会看到「第 1 页」配 page=2 的 URL。
 // 用户手动切换开关时由 onHighChange 自己重置页码，够用。
 watch(() => route.fullPath, applyFromRoute)
 
 onBeforeUnmount(() => {
+  requestController?.abort()
+  requestController = null
+  metaController?.abort()
+  metaController = null
+  latest.next()
   if (clockTimer !== null) {
     clearInterval(clockTimer)
     clockTimer = null
@@ -894,23 +1059,25 @@ onBeforeUnmount(() => {
 
 onMounted(() => {
   void applyFromRoute()
+  metaController = new AbortController()
+  const metaSignal = metaController.signal
   clockTimer = setInterval(() => {
     clock.value = Date.now()
   }, 60_000)
   // 词表加载失败不影响检索，命中标签会退回显示标签 id
-  void listTags()
+  void listTags({ signal: metaSignal })
     .then((list) => {
       tags.value = list
     })
     .catch(() => undefined)
   // 发布单位来自后端统计；失败就不展示这一组筛选，不阻塞检索本身
-  void listSources()
+  void listSources(false, { signal: metaSignal })
     .then((list) => {
       sources.value = list
     })
     .catch(() => undefined)
   // 行业候选来自受控词表；失败就不展示这一组筛选
-  void listIndustries()
+  void listIndustries(false, { signal: metaSignal })
     .then((list) => {
       industries.value = list
     })
@@ -919,11 +1086,11 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="search">
+  <section class="search" :data-state="searchState" :aria-busy="loading">
     <header class="page-head">
       <h1>信息检索</h1>
       <p class="page-head__desc">
-        输入关键词检索公告，结果按相关度排序并可按 6 个大类（含其他）过滤。
+        输入关键词检索公告，结果按关键词相关度排序并可按 6 个大类（含其他）过滤。
       </p>
     </header>
 
@@ -937,9 +1104,8 @@ onMounted(() => {
           maxlength="100"
           placeholder="如：项目申报、资金补贴、专精特新"
           autocomplete="off"
-          role="combobox"
           aria-autocomplete="list"
-          aria-controls="search-suggest"
+          :aria-controls="suggestOpen && suggestions.length ? 'search-suggest' : undefined"
           :aria-expanded="suggestOpen && suggestions.length > 0"
           :aria-activedescendant="suggestIndex >= 0 ? `search-suggest-${suggestIndex}` : undefined"
           @focus="suggestOpen = true"
@@ -1111,10 +1277,10 @@ onMounted(() => {
       </div>
 
       <div class="adv-row">
-        <span class="adv-row__label">相关度</span>
+        <span class="adv-row__label">价值</span>
         <div class="adv-row__body">
-          <el-checkbox v-model="highRelevanceOnly" :disabled="!submitted" @change="onHighChange">
-            仅看高相关度（文章相关度 ≥80 分）
+          <el-checkbox v-model="highValueOnly" :disabled="!submitted" @change="onHighChange">
+            仅看高价值
           </el-checkbox>
           <span v-if="!submitted" class="adv-hint">输入关键词后可用</span>
         </div>
@@ -1150,7 +1316,30 @@ onMounted(() => {
 
     <p class="status" role="status">{{ statusText }}</p>
 
-    <SkeletonList v-if="loading" :rows="5" />
+    <p
+      v-if="searchState === 'refreshing'"
+      class="block-refreshing"
+      role="status"
+      aria-live="polite"
+    >
+      正在刷新结果，旧结果暂时保留…
+    </p>
+
+    <SkeletonList v-if="searchState === 'initialLoading'" :rows="5" />
+
+    <EmptyState
+      v-else-if="searchState === 'forbidden'"
+      variant="error"
+      :title="forbiddenStatus === 401 ? '登录状态已失效' : '无权限执行检索'"
+      :description="`${error}。${forbiddenHint(forbiddenStatus)}`"
+    >
+      <template #action>
+        <el-button v-if="forbiddenStatus === 401" type="primary" @click="goLogin">
+          重新登录
+        </el-button>
+        <span v-else>请联系管理员开通检索权限。</span>
+      </template>
+    </EmptyState>
 
     <EmptyState v-else-if="error" variant="error" title="检索失败" :description="error">
       <template #action>
@@ -1192,6 +1381,7 @@ onMounted(() => {
           :industry="card.industry"
           :industry-name="card.industry ? industryName(card.industry) : ''"
           :score="card.score"
+          :value-band="card.valueBand"
           :summary="card.summary"
           :matched-terms="card.matchedTerms"
         />
@@ -1203,6 +1393,7 @@ onMounted(() => {
         :page-size="pageSize"
         :page-size-options="PAGE_SIZE_OPTIONS"
         :total="loadedCount"
+        total-scope="exact"
         @update:page="changePage"
         @update:page-size="changePageSize"
       />
@@ -1211,6 +1402,12 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.block-refreshing {
+  margin: 0 0 var(--space-3);
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+}
+
 .cat-hint {
   margin: 0 0 var(--space-3);
   padding: var(--space-2) var(--space-3);

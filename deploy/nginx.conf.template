@@ -7,18 +7,25 @@ map $sent_http_content_type $csp_header {
     default "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'";
 }
 
-# 上游 API 鉴权头：客户端自带 X-API-Key 时原样透传，没带才回落到部署配置的
-# INSIGHT_API_KEY。旧写法 proxy_set_header X-API-Key "${INSIGHT_API_KEY}" 在
-# 未注入服务 key（为空串）时会无条件把客户端带来的头覆盖成空串，导致外部经
-# Nginx 用 X-API-Key 调用一律 401；同时浏览器登录用户只带 Authorization，
-# 不会被这里注入的 key 影响（空串时 Nginx 不会向上游发送该头）。
-# 注意：未带 X-API-Key 的请求（含浏览器流量）在配置了 INSIGHT_API_KEY 时仍会
-# 获得服务 key，生产部署不要只依赖这一层隔离匿名访问；INSIGHT_API_KEY 的值
-# 会进入双引号字符串，不要包含 $、"、\。
-map $http_x_api_key $insight_api_key_header {
-    ""      "${INSIGHT_API_KEY}";
+# 上游 API 鉴权头（浏览器反代）：
+# - 客户端自带 X-API-Key 时原样透传（即使同时带 Authorization）；
+# - 只要有 Authorization 就不注入服务 key：登录过期/伪造 Bearer 不得被
+#   Nginx 自动补成服务级凭据；
+# - 仅当既无 Authorization 也无 X-API-Key 时才回落到 INSIGHT_API_KEY。
+# 官方 compose 用 WEB_INSIGHT_API_KEY 控制该回落并默认留空（不注入）；
+# 显式设置它会让匿名请求获得服务级权限，仅限受信内网部署。
+# INSIGHT_API_KEY 的值会进入双引号字符串，不要包含 $、"、\。
+map "$http_authorization:$http_x_api_key" $insight_api_key_header {
+    "~^:$" "${INSIGHT_API_KEY}";
     default $http_x_api_key;
 }
+
+# 请求体上限（WP10 §5.3 / WP9）：后端全局上限为 8 MiB（8388608 字节，超限返回统一
+# JSON 413 envelope）。这里显式设为略高于后端的 9m，让 8–9 MiB 的请求仍能到达 API 并由
+# API 返回 JSON 413/41301；超过 9m 时 Nginx 才会直接返回 HTML 413，Web 客户端 http.ts
+# 会把非 JSON 413 映射为用户安全、不可自动重试的 validation 错误（不展示 HTML 原文）。
+# 不设置时 Nginx 默认 1m，会过早拦截合法请求并返回 HTML 413。
+client_max_body_size 9m;
 
 server {
     listen 80 default_server;

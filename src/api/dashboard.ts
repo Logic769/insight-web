@@ -3,9 +3,9 @@ import type { ArticleListItem } from './articles'
 
 /** GET /v1/recommendations 的 data 项：文章列表字段 + 个性化综合分 */
 export interface RecommendationItem extends ArticleListItem {
-  /** 个性化综合分（0-1），与文章级语义分 relevance_score 不是同一个分数 */
+  /** 个性化综合分（0-1），与文章价值分 value_score 不是同一个分数 */
   relevance: number
-  /** 画像排序理由；文章级语义理由见 ArticleListItem.relevance_reason */
+  /** 画像排序理由；文章价值理由见 ArticleListItem.relevance_reason */
   profile_reason: string
 }
 
@@ -14,11 +14,17 @@ export interface RecommendationPage {
   personalized: boolean
 }
 
-export async function listRecommendations(limit = 10): Promise<RecommendationPage> {
+export async function listRecommendations(
+  limit = 10,
+  options: { signal?: AbortSignal } = {},
+): Promise<RecommendationPage> {
   const payload = await http.get<{
     data: RecommendationItem[]
     meta: { total: number; limit: number; personalized: boolean }
-  }>('/v1/recommendations', { params: { limit } })
+  }>('/v1/recommendations', {
+    params: { limit },
+    ...(options.signal ? { signal: options.signal } : {}),
+  })
   return { items: payload.data, personalized: payload.meta.personalized }
 }
 
@@ -41,9 +47,13 @@ export interface TodoPage {
   total: number
 }
 
-export async function listTodos(limit = 5): Promise<TodoPage> {
+export async function listTodos(
+  limit = 5,
+  options: { signal?: AbortSignal } = {},
+): Promise<TodoPage> {
   const payload = await http.get<{ data: TodoItem[]; meta?: { total?: number } }>('/v1/todos', {
     params: { limit },
+    ...(options.signal ? { signal: options.signal } : {}),
   })
   return { items: payload.data, total: payload.meta?.total ?? payload.data.length }
 }

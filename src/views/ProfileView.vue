@@ -6,10 +6,14 @@
  * （2）我的收藏：展示 /v1/me/favorites，支持取消收藏与批量操作
  * （3）浏览历史：/v1/me/history，按时间倒序，支持清空
  * （4）个性化设置：关注领域、消息推送开关、推送时间偏好，保存到 /v1/me/preferences
- * （5）修改密码：验证原密码，新密码满足大小写+数字+特殊字符且 ≥8 位（后端 /v1/auth/password）
+ * （5）修改密码：验证原密码，新密码满足大小写+数字+特殊字符且 ≥8 位（后端校验）
+ *
+ * WP7 状态契约：favoritesState / historyState 明确 initialLoading / refreshing / loaded /
+ * empty / partial / error / forbidden；保留旧内容时提示「更新失败，显示上次结果」。
+ * 收藏取消以服务端 removed 结果为准：HTTP 成功但 removed=false 不扣总数、不移除条目。
  */
-import { computed, onMounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 // 显式 import 不会被 ElementPlusResolver 注入样式，必须手动引入 message 的 CSS。
 import 'element-plus/es/components/message/style/css'
@@ -17,26 +21,34 @@ import { useAuthStore } from '@/stores/auth'
 import { useNarrowViewport } from '@/composables/useNarrowViewport'
 import { categoryName } from '@/constants/categories'
 import { formatLocalDateTime, formatRelativeTime } from '@/utils/format'
+import { mapWithConcurrency } from '@/utils/concurrency'
 import AppPager from '@/components/AppPager.vue'
 import EmptyState from '@/components/EmptyState.vue'
-import { HttpError } from '@/api/http'
+import { HttpError, isCanceledError } from '@/api/http'
+import { forbiddenMessage, forbiddenStatusOf, type PageState } from '@/utils/pageState'
 import {
+  batchRemoveFavorites,
   clearHistory as clearHistoryApi,
+  createIdempotencyKey,
   getPreferences,
   listFavorites,
   listHistory,
   removeFavorite,
   savePreferences as savePreferencesApi,
+  type BatchDeleteResponse,
   type FavoriteItem,
   type HistoryItem,
   type Preferences as ApiPreferences,
+  type RemoveFavoriteResult,
 } from '@/api/account'
+import { formatTotalLabel, type TotalScope } from '@/utils/pagination'
 import { changePassword } from '@/api/auth'
 import { listIndustries, type IndustryStat } from '@/api/industries'
 import { passwordRules } from '@/utils/password'
 
 const auth = useAuthStore()
 const route = useRoute()
+const router = useRouter()
 const { isNarrow } = useNarrowViewport()
 
 type TabKey = 'favorites' | 'history' | 'settings' | 'password'
@@ -51,28 +63,90 @@ function initialTab(): TabKey {
 
 const activeTab = ref<TabKey>(initialTab())
 
+// ── 收藏 / 历史列表状态 ────────────────────────────────
+const FAVORITE_REMOVE_CONCURRENCY = 4
 const favorites = ref<FavoriteItem[]>([])
 const history = ref<HistoryItem[]>([])
 const selectedIds = ref<string[]>([])
 const favoritesLoading = ref(false)
+const favoritesLoaded = ref(false)
 const favoritesError = ref('')
+const favoritesForbidden = ref<401 | 403 | 0>(0)
+const favoritesStale = ref(false)
 const historyLoading = ref(false)
+const historyLoaded = ref(false)
 const historyError = ref('')
+const historyForbidden = ref<401 | 403 | 0>(0)
+const historyStale = ref(false)
+const historyClearing = ref(false)
+const historyActionError = ref('')
+const confirmingClearHistory = ref(false)
 const favoritesTotal = ref(0)
 const historyTotal = ref(0)
+const favoritesTotalScope = ref<TotalScope | undefined>(undefined)
+const historyTotalScope = ref<TotalScope | undefined>(undefined)
+const favoritesHasMore = ref(false)
+const historyHasMore = ref(false)
 const PAGE_SIZE_OPTIONS = [10, 20, 50]
 const favoritesPage = ref(1)
 const favoritesPageSize = ref(20)
 const historyPage = ref(1)
 const historyPageSize = ref(20)
-const favoritesTotalPages = computed(() =>
+const favoritesBasePages = computed(() =>
   Math.max(1, Math.ceil(favoritesTotal.value / favoritesPageSize.value)),
 )
-const historyTotalPages = computed(() =>
+const historyBasePages = computed(() =>
   Math.max(1, Math.ceil(historyTotal.value / historyPageSize.value)),
+)
+const favoritesTotalIsLowerBound = computed(() => favoritesTotalScope.value !== 'exact')
+const historyTotalIsLowerBound = computed(() => historyTotalScope.value !== 'exact')
+const favoritesTotalPages = computed(
+  () =>
+    favoritesBasePages.value + (favoritesTotalIsLowerBound.value && favoritesHasMore.value ? 1 : 0),
+)
+const historyTotalPages = computed(
+  () => historyBasePages.value + (historyTotalIsLowerBound.value && historyHasMore.value ? 1 : 0),
+)
+const favoritesTotalText = computed(() =>
+  formatTotalLabel(favoritesTotal.value, favoritesTotalScope.value),
+)
+const historyHintText = computed(() =>
+  historyTotalIsLowerBound.value
+    ? `最近浏览${formatTotalLabel(historyTotal.value, historyTotalScope.value)}`
+    : `最近浏览 ${historyTotal.value} 条`,
 )
 let favoritesRequestId = 0
 let historyRequestId = 0
+let favoritesController: AbortController | null = null
+let historyController: AbortController | null = null
+/** 当前列表数据实际所属的页/页大小：加载失败时把页码回退到这里，避免页码与旧数据错位 */
+let favoritesLoadedPage = 1
+let favoritesLoadedPageSize = 20
+let historyLoadedPage = 1
+let historyLoadedPageSize = 20
+
+const favoritesRefreshing = computed(() => favoritesLoading.value && favoritesLoaded.value)
+const historyRefreshing = computed(() => historyLoading.value && historyLoaded.value)
+const favoritesState = computed<PageState>(() => {
+  if (favoritesForbidden.value) return 'forbidden'
+  if (favoritesLoading.value && !favoritesLoaded.value) return 'initialLoading'
+  if (favoritesRefreshing.value) return 'refreshing'
+  if (favoritesStale.value || failedFavoriteOps.value.length > 0) return 'partial'
+  if (favoritesError.value && !favoritesLoaded.value) return 'error'
+  if (favoritesLoaded.value && favoritesTotal.value === 0) return 'empty'
+  if (favoritesLoaded.value) return 'loaded'
+  return 'initialLoading'
+})
+const historyState = computed<PageState>(() => {
+  if (historyForbidden.value) return 'forbidden'
+  if (historyLoading.value && !historyLoaded.value) return 'initialLoading'
+  if (historyRefreshing.value) return 'refreshing'
+  if (historyStale.value) return 'partial'
+  if (historyError.value && !historyLoaded.value) return 'error'
+  if (historyLoaded.value && historyTotal.value === 0) return 'empty'
+  if (historyLoaded.value) return 'loaded'
+  return 'initialLoading'
+})
 
 function flash(message: string): void {
   ElMessage({
@@ -91,16 +165,48 @@ function describeError(error: unknown): string {
       : '请求失败'
 }
 
+function goLogin(): void {
+  void router.push({ path: '/login', query: { redirect: route.fullPath } }).catch(() => undefined)
+}
+
+/** 列表代次：每次 load 开始递增，用于判断写操作期间是否发生了分页/刷新 */
+let favoritesListEpoch = 0
+/** 进行中的收藏写操作计数与对账标记（所有写操作共享并发槽） */
+let favoritesMutationActive = 0
+let favoritesReconcilePending = false
+let favoriteSlotActive = 0
+const favoriteSlotWaiters: Array<() => void> = []
+
+async function acquireFavoriteSlot(): Promise<void> {
+  if (favoriteSlotActive < FAVORITE_REMOVE_CONCURRENCY) {
+    favoriteSlotActive += 1
+    return
+  }
+  await new Promise<void>((resolve) => favoriteSlotWaiters.push(resolve))
+}
+
+function releaseFavoriteSlot(): void {
+  const next = favoriteSlotWaiters.shift()
+  if (next) next()
+  else favoriteSlotActive = Math.max(0, favoriteSlotActive - 1)
+}
+
 async function loadFavorites(): Promise<void> {
+  favoritesListEpoch += 1
+  favoritesController?.abort()
+  const controller = new AbortController()
+  favoritesController = controller
   const requestId = ++favoritesRequestId
   favoritesLoading.value = true
   favoritesError.value = ''
+  favoritesForbidden.value = 0
   try {
     const result = await listFavorites(
       favoritesPageSize.value,
       (favoritesPage.value - 1) * favoritesPageSize.value,
+      { signal: controller.signal },
     )
-    if (requestId !== favoritesRequestId) return
+    if (requestId !== favoritesRequestId || controller.signal.aborted) return
     // 删掉当前页最后一条后页码可能越界：回到最后一页重取
     const lastPage = Math.max(1, Math.ceil(result.total / favoritesPageSize.value))
     if (result.items.length === 0 && result.total > 0 && favoritesPage.value > lastPage) {
@@ -108,71 +214,148 @@ async function loadFavorites(): Promise<void> {
       await loadFavorites()
       return
     }
+    if (result.total === 0 && favoritesPage.value !== 1) favoritesPage.value = 1
     favorites.value = result.items
     favoritesTotal.value = result.total
+    favoritesTotalScope.value = result.totalScope
+    favoritesHasMore.value = result.hasMore === true
+    favoritesLoaded.value = true
+    favoritesStale.value = false
+    favoritesLoadedPage = favoritesPage.value
+    favoritesLoadedPageSize = favoritesPageSize.value
+    const visibleIds = new Set(result.items.map((item) => item.article_id))
+    selectedIds.value = selectedIds.value.filter((id) => visibleIds.has(id))
+    const hadFailures = failedFavoriteOps.value.length > 0
+    failedFavoriteOps.value = failedFavoriteOps.value.filter((op) => visibleIds.has(op.id))
+    // 翻页/刷新后失败项不在当前页：同步清掉结果文案，避免「失败项列表已消失但文案仍说失败」
+    if (hadFailures && failedFavoriteOps.value.length === 0) favoriteActionMessage.value = ''
   } catch (error) {
-    if (requestId === favoritesRequestId) favoritesError.value = describeError(error)
+    if (requestId !== favoritesRequestId || controller.signal.aborted || isCanceledError(error)) {
+      return
+    }
+    const forbiddenCode = forbiddenStatusOf(error)
+    if (forbiddenCode) {
+      favoritesForbidden.value = forbiddenCode
+      favoritesError.value = forbiddenMessage(forbiddenCode, '收藏')
+    } else {
+      favoritesError.value = describeError(error)
+    }
+    if (favoritesLoaded.value) {
+      favoritesStale.value = true
+      favoritesPage.value = favoritesLoadedPage
+      favoritesPageSize.value = favoritesLoadedPageSize
+    }
   } finally {
-    if (requestId === favoritesRequestId) favoritesLoading.value = false
+    if (requestId === favoritesRequestId) {
+      favoritesLoading.value = false
+      if (favoritesController === controller) favoritesController = null
+    }
   }
 }
 
 async function loadHistory(): Promise<void> {
+  historyController?.abort()
+  const controller = new AbortController()
+  historyController = controller
   const requestId = ++historyRequestId
   historyLoading.value = true
   historyError.value = ''
+  historyForbidden.value = 0
+  historyActionError.value = ''
   try {
     const result = await listHistory(
       historyPageSize.value,
       (historyPage.value - 1) * historyPageSize.value,
+      { signal: controller.signal },
     )
-    if (requestId !== historyRequestId) return
+    if (requestId !== historyRequestId || controller.signal.aborted) return
     const lastPage = Math.max(1, Math.ceil(result.total / historyPageSize.value))
     if (result.items.length === 0 && result.total > 0 && historyPage.value > lastPage) {
       historyPage.value = lastPage
       await loadHistory()
       return
     }
+    if (result.total === 0 && historyPage.value !== 1) historyPage.value = 1
     history.value = result.items
     historyTotal.value = result.total
+    historyTotalScope.value = result.totalScope
+    historyHasMore.value = result.hasMore === true
+    historyLoaded.value = true
+    historyStale.value = false
+    historyLoadedPage = historyPage.value
+    historyLoadedPageSize = historyPageSize.value
   } catch (error) {
-    if (requestId === historyRequestId) historyError.value = describeError(error)
+    if (requestId !== historyRequestId || controller.signal.aborted || isCanceledError(error)) {
+      return
+    }
+    const forbiddenCode = forbiddenStatusOf(error)
+    if (forbiddenCode) {
+      historyForbidden.value = forbiddenCode
+      historyError.value = forbiddenMessage(forbiddenCode, '浏览历史')
+    } else {
+      historyError.value = describeError(error)
+    }
+    if (historyLoaded.value) {
+      historyStale.value = true
+      historyPage.value = historyLoadedPage
+      historyPageSize.value = historyLoadedPageSize
+    }
   } finally {
-    if (requestId === historyRequestId) historyLoading.value = false
+    if (requestId === historyRequestId) {
+      historyLoading.value = false
+      if (historyController === controller) historyController = null
+    }
   }
 }
 
 function changeFavoritesPage(page: number): void {
+  if (favoritesForbidden.value) return
   if (page < 1 || page > favoritesTotalPages.value || page === favoritesPage.value) return
   favoritesPage.value = page
   selectedIds.value = []
+  confirmingBatchRemove.value = false
   void loadFavorites()
 }
 
 function changeFavoritesPageSize(size: number): void {
+  if (favoritesForbidden.value) return
   if (size === favoritesPageSize.value) return
   favoritesPageSize.value = size
   favoritesPage.value = 1
   selectedIds.value = []
+  confirmingBatchRemove.value = false
   void loadFavorites()
 }
 
 function changeHistoryPage(page: number): void {
+  if (historyForbidden.value) return
   if (page < 1 || page > historyTotalPages.value || page === historyPage.value) return
   historyPage.value = page
+  confirmingClearHistory.value = false
   void loadHistory()
 }
 
 function changeHistoryPageSize(size: number): void {
+  if (historyForbidden.value) return
   if (size === historyPageSize.value) return
   historyPageSize.value = size
   historyPage.value = 1
+  confirmingClearHistory.value = false
   void loadHistory()
 }
 
 onMounted(() => {
   void loadFavorites()
   void loadHistory()
+})
+
+onBeforeUnmount(() => {
+  favoritesController?.abort()
+  favoritesController = null
+  historyController?.abort()
+  historyController = null
+  favoritesRequestId += 1
+  historyRequestId += 1
 })
 
 // ── 个人信息 ───────────────────────────────────────────
@@ -185,55 +368,392 @@ const avatarText = computed(() =>
 )
 
 // ── 收藏 ───────────────────────────────────────────────
+interface FavoriteFailure {
+  id: string
+  title: string
+  reason: string
+  /** false 表示该项不可重试（如 invalid）；缺省按可重试处理以兼容旧路径 */
+  retryable?: boolean
+}
+const pendingFavoriteIds = ref<string[]>([])
+const failedFavoriteOps = ref<FavoriteFailure[]>([])
+/** 批删失败项复用同一 Idempotency-Key：超时/503 后重试不能丢失首次结果 */
+const failedFavoriteKeys = new Map<string, string>()
+/** 记录失败批次的原始请求体（article_ids）与 key：重放必须同 key 同 body，单条重试也要展开原批次 */
+interface FailedBatchContext {
+  key: string
+  ids: string[]
+}
+const failedBatchContexts = new Map<string, FailedBatchContext>()
+function clearFailedBatchState(ids: string[]): void {
+  for (const id of ids) {
+    failedFavoriteKeys.delete(id)
+    failedBatchContexts.delete(id)
+  }
+}
+const favoriteRemoving = ref(false)
+const favoriteActionMessage = ref('')
+const favoriteActionTone = ref<'success' | 'warning' | 'error'>('success')
+const confirmingBatchRemove = ref(false)
+const retryableFavoriteFailures = computed(() =>
+  failedFavoriteOps.value.filter((op) => op.retryable !== false),
+)
+
 const allSelected = computed(
   () => favorites.value.length > 0 && selectedIds.value.length === favorites.value.length,
 )
 
+function isFavoritePending(id: string): boolean {
+  return pendingFavoriteIds.value.includes(id)
+}
+
+function setFavoritePending(ids: string[], pending: boolean): void {
+  const next = new Set(pendingFavoriteIds.value)
+  for (const id of ids) {
+    if (pending) next.add(id)
+    else next.delete(id)
+  }
+  pendingFavoriteIds.value = [...next]
+}
+
 function toggleSelect(id: string): void {
+  if (favoritesForbidden.value) return
   const index = selectedIds.value.indexOf(id)
   if (index >= 0) selectedIds.value.splice(index, 1)
   else selectedIds.value.push(id)
+  confirmingBatchRemove.value = false
 }
 
 function toggleSelectAll(): void {
+  if (favoritesForbidden.value) return
   selectedIds.value = allSelected.value ? [] : favorites.value.map((item) => item.article_id)
+  confirmingBatchRemove.value = false
+}
+
+type RemoveOutcome =
+  { id: string; ok: true; removed: boolean } | { id: string; ok: false; error: unknown }
+
+function batchItemFailureReason(status: string, code: string | null): string {
+  if (status === 'invalid' || code === 'invalid_article_id') return '无效的文章 ID（服务端未删除）'
+  if (code === 'db_busy') return '数据库繁忙，请稍后重试'
+  if (code === 'idempotency_key_conflict') return '操作冲突，请刷新后重试'
+  return '服务端未确认移除（removed 不为 true）'
+}
+
+/** 旧测试/旧模块 mock 可能没有导出 batchRemoveFavorites：缺失时走逐条 DELETE 灰度回退 */
+function canUseBatchRemoveApi(): boolean {
+  try {
+    return typeof batchRemoveFavorites === 'function'
+  } catch {
+    return false
+  }
 }
 
 async function removeFavorites(ids: string[]): Promise<void> {
-  if (ids.length === 0) return
-  const results = await Promise.allSettled(ids.map((id) => removeFavorite(id)))
-  const removed = new Set(ids.filter((_, index) => results[index]?.status === 'fulfilled'))
-  if (removed.size === 0) {
-    flash('取消收藏失败，请稍后重试')
+  if (ids.length === 0 || favoritesForbidden.value) return
+  const visibleIds = new Set(favorites.value.map((item) => item.article_id))
+  let targets = [...new Set(ids)].filter((id) => visibleIds.has(id) && !isFavoritePending(id))
+  if (targets.length === 0) return
+  // 多失败批次/混合新选择：按失败上下文分组串行重试，保证每组都使用各自原 key + 原请求体
+  const selectedContexts = new Map<string, FailedBatchContext>()
+  for (const id of targets) {
+    const context = failedBatchContexts.get(id)
+    if (context) selectedContexts.set(context.key, context)
+  }
+  const freshTargets = targets.filter((id) => !failedBatchContexts.has(id))
+  if (selectedContexts.size > 1 || (selectedContexts.size > 0 && freshTargets.length > 0)) {
+    const groups: string[][] = []
+    for (const context of selectedContexts.values()) {
+      const groupIds = context.ids.filter((id) => visibleIds.has(id) && !isFavoritePending(id))
+      if (groupIds.length > 0) groups.push(groupIds)
+    }
+    if (freshTargets.length > 0) groups.push(freshTargets)
+    for (const groupIds of groups) {
+      await removeFavorites(groupIds)
+    }
     return
   }
-  favorites.value = favorites.value.filter((item) => !removed.has(item.article_id))
-  favoritesTotal.value = Math.max(0, favoritesTotal.value - removed.size)
-  selectedIds.value = selectedIds.value.filter((id) => !removed.has(id))
-  flash(`已取消收藏 ${removed.size} 条${removed.size < ids.length ? '（部分失败）' : ''}`)
-  // 本页被删空但还有其它页：重取当前页或回退到上一页，不能直接显示「还没有收藏」
-  if (favorites.value.length === 0 && favoritesTotal.value > 0) void loadFavorites()
+  // 来自失败批次（503/超时结果未知）的项：单条重试也要展开原批次请求体并复用原 key（同 key 同 body 才能命中重放）
+  const replayContext = targets
+    .map((id) => failedBatchContexts.get(id))
+    .find((context): context is FailedBatchContext => Boolean(context))
+  if (replayContext) {
+    const expanded = replayContext.ids.filter((id) => visibleIds.has(id) && !isFavoritePending(id))
+    targets = [...new Set([...targets, ...expanded])]
+  }
+  const requestBatchIds = replayContext ? [...replayContext.ids] : targets
+  const isBatch = targets.length > 1 || Boolean(replayContext)
+  const useBatchApi = isBatch && canUseBatchRemoveApi()
+  if (isBatch && favoriteRemoving.value) return
+  if (isBatch) favoriteRemoving.value = true
+  confirmingBatchRemove.value = false
+  favoriteActionMessage.value = ''
+  setFavoritePending(targets, true)
+  // 记录写操作开始时的列表代次与加载状态：期间若发生翻页/刷新，列表响应可能已包含本次删除结果，
+  // 此时禁止本地再次扣减总数，改为所有写操作结束后按服务端事实重新拉取当前有效页。
+  const epochAtStart = favoritesListEpoch
+  const listLoadingAtStart = favoritesLoading.value
+  favoritesMutationActive += 1
+  const titles = new Map(favorites.value.map((item) => [item.article_id, item.title]))
+  const removedIds: string[] = []
+  const absentIds: string[] = []
+  const failures: FavoriteFailure[] = []
+  let batchFavoriteTotal: number | null = null
+  let batchTone: 'success' | 'warning' | 'error' | null = null
+  let batchMessage = ''
+  let reconcileAfterBatch = false
+  try {
+    if (useBatchApi) {
+      const existingKeys = new Set(
+        targets
+          .map((id) => failedFavoriteKeys.get(id))
+          .filter((key): key is string => typeof key === 'string' && key !== ''),
+      )
+      const reuseKey =
+        replayContext?.key ??
+        (existingKeys.size === 1 && targets.every((id) => failedFavoriteKeys.has(id))
+          ? [...existingKeys][0]!
+          : undefined)
+      const idempotencyKey = reuseKey ?? createIdempotencyKey('fav')
+      let response: BatchDeleteResponse | null = null
+      try {
+        response = await batchRemoveFavorites(requestBatchIds, { idempotencyKey })
+      } catch (error) {
+        const retryable =
+          error instanceof HttpError
+            ? error.retryable ||
+              error.recoveryClass === 'retry_later' ||
+              error.recoveryClass === 'retry_wait'
+            : true
+        const reason = describeError(error)
+        for (const id of targets) {
+          failures.push({ id, title: titles.get(id) ?? id, reason, retryable })
+          if (retryable) {
+            failedFavoriteKeys.set(id, idempotencyKey)
+            failedBatchContexts.set(id, { key: idempotencyKey, ids: requestBatchIds })
+          } else {
+            clearFailedBatchState([id])
+          }
+        }
+        batchTone = retryable ? 'warning' : 'error'
+        batchMessage = retryable
+          ? `取消收藏结果未确认：本次未变更列表（${reason}），可重试或刷新对账`
+          : `取消收藏失败：${reason}`
+      }
+      if (response) {
+        // 200 响应已由服务端提交并缓存；该批次的失败/无效项重试属于新操作，不复用旧 key
+        clearFailedBatchState([...new Set([...targets, ...requestBatchIds])])
+        const byId = new Map<string, BatchDeleteResponse['results'][number]>()
+        for (const item of response.results) {
+          if (!byId.has(item.article_id)) byId.set(item.article_id, item)
+        }
+        let missingResult = false
+        let hasUnconfirmed = false
+        for (const id of targets) {
+          const item = byId.get(id)
+          if (!item) {
+            missingResult = true
+            failures.push({
+              id,
+              title: titles.get(id) ?? id,
+              reason: '服务端未返回该条结果，未确认删除',
+              retryable: true,
+            })
+          } else if (item.removed === true) {
+            removedIds.push(id)
+          } else if (item.status === 'already_absent') {
+            absentIds.push(id)
+          } else {
+            const retryable = item.retryable === true
+            if (item.code === 'unconfirmed_remove') hasUnconfirmed = true
+            failures.push({
+              id,
+              title: titles.get(id) ?? id,
+              reason: batchItemFailureReason(item.status, item.code),
+              retryable,
+            })
+          }
+        }
+        const removedCount =
+          typeof response.removed_count === 'number' ? response.removed_count : removedIds.length
+        const notRemovedCount =
+          typeof response.not_removed_count === 'number'
+            ? response.not_removed_count
+            : Math.max(0, response.unique_count - removedCount)
+        if (
+          typeof response.favorite_total === 'number' &&
+          Number.isFinite(response.favorite_total)
+        ) {
+          batchFavoriteTotal = response.favorite_total
+        }
+        if (batchFavoriteTotal === null && (absentIds.length > 0 || hasUnconfirmed)) {
+          reconcileAfterBatch = true
+        }
+        // >100 分块后续块失败：保留失败块上下文用于同 key 同 body 重放，并触发刷新对账
+        for (const chunkFailure of response.chunk_failures ?? []) {
+          for (const id of chunkFailure.article_ids) {
+            if (!titles.has(id)) continue
+            failedFavoriteKeys.set(id, chunkFailure.idempotency_key)
+            failedBatchContexts.set(id, {
+              key: chunkFailure.idempotency_key,
+              ids: [...chunkFailure.article_ids],
+            })
+          }
+          if (chunkFailure.code === 'unconfirmed_remove') reconcileAfterBatch = true
+        }
+        if (response.results.length === 0 || missingResult) reconcileAfterBatch = true
+        batchTone = failures.length > 0 ? (removedIds.length > 0 ? 'warning' : 'error') : 'success'
+        const outcomeWord =
+          failures.length === 0
+            ? absentIds.length > 0
+              ? '已对账'
+              : '成功'
+            : removedIds.length > 0
+              ? '部分成功'
+              : '未成功'
+        batchMessage = `取消收藏${outcomeWord}：实际删除 ${removedCount} / 未删除 ${notRemovedCount}（成功 ${removedIds.length} / 未变更 ${absentIds.length} / 无效或失败 ${failures.length}）${response.idempotent_replay ? '；服务端幂等重放' : ''}`
+      }
+    } else {
+      const outcomes = await mapWithConcurrency(
+        targets,
+        FAVORITE_REMOVE_CONCURRENCY,
+        async (id): Promise<RemoveOutcome> => {
+          await acquireFavoriteSlot()
+          try {
+            const result: RemoveFavoriteResult | undefined = await removeFavorite(id)
+            // 只有服务端明确返回 removed === true 才确认移除；空响应/缺字段不乐观扣减
+            return { id, ok: true, removed: result?.removed === true }
+          } catch (error) {
+            return { id, ok: false, error }
+          } finally {
+            releaseFavoriteSlot()
+          }
+        },
+      )
+      for (const outcome of outcomes) {
+        clearFailedBatchState([outcome.id])
+        if (outcome.ok && outcome.removed) {
+          removedIds.push(outcome.id)
+        } else if (outcome.ok) {
+          failures.push({
+            id: outcome.id,
+            title: titles.get(outcome.id) ?? outcome.id,
+            reason: '服务端未确认移除（removed 不为 true）',
+          })
+        } else {
+          failures.push({
+            id: outcome.id,
+            title: titles.get(outcome.id) ?? outcome.id,
+            reason: describeError(outcome.error),
+          })
+        }
+      }
+    }
+  } finally {
+    setFavoritePending(targets, false)
+    if (isBatch) favoriteRemoving.value = false
+  }
+  const removableIds = [...removedIds, ...absentIds]
+  const listTouchedDuringMutation =
+    listLoadingAtStart || favoritesLoading.value || favoritesListEpoch !== epochAtStart
+  try {
+    if (!listTouchedDuringMutation) {
+      if (removableIds.length) {
+        const removableSet = new Set(removableIds)
+        favorites.value = favorites.value.filter((item) => !removableSet.has(item.article_id))
+        selectedIds.value = selectedIds.value.filter((id) => !removableSet.has(id))
+      }
+      if (batchFavoriteTotal !== null) {
+        favoritesTotal.value = Math.max(0, batchFavoriteTotal)
+        favoritesTotalScope.value = 'exact'
+        favoritesHasMore.value = false
+      } else if (removedIds.length) {
+        favoritesTotal.value = Math.max(0, favoritesTotal.value - removedIds.length)
+      }
+    } else if (removableIds.length) {
+      // 列表在写操作期间被重新加载：其 total/items 可能已含本次删除，不重复扣减，结束后统一对账
+      favoritesReconcilePending = true
+    } else if (batchFavoriteTotal !== null) {
+      // 列表在写期间已重载：服务端总数仍需在批次结束后以最新列表为准
+      favoritesReconcilePending = true
+    }
+    const targetSet = new Set(targets)
+    failedFavoriteOps.value = [
+      ...failedFavoriteOps.value.filter((op) => !targetSet.has(op.id)),
+      ...failures,
+    ]
+    if (batchTone && batchMessage) {
+      favoriteActionTone.value = batchTone
+      favoriteActionMessage.value = batchMessage
+      flash(batchMessage)
+    } else {
+      const successCount = removedIds.length
+      const failureCount = failedFavoriteOps.value.length
+      const newFailureCount = failures.length
+      favoriteActionTone.value =
+        failureCount === 0 ? 'success' : successCount === 0 ? 'error' : 'warning'
+      favoriteActionMessage.value = `${newFailureCount === 0 && failureCount === 0 ? '取消收藏成功' : successCount === 0 ? '取消收藏失败' : '取消收藏部分成功'}：成功 ${successCount} / 失败 ${failureCount}`
+      flash(favoriteActionMessage.value)
+    }
+  } finally {
+    favoritesMutationActive = Math.max(0, favoritesMutationActive - 1)
+    if (favoritesMutationActive === 0) {
+      if (favoritesReconcilePending) {
+        favoritesReconcilePending = false
+        void loadFavorites()
+      } else if (reconcileAfterBatch) {
+        void loadFavorites()
+      } else if (removableIds.length && !listTouchedDuringMutation) {
+        // 本页被删空但还有其它页：重取当前页或回退到上一页，不能直接显示「还没有收藏」
+        if (favorites.value.length === 0 && favoritesTotal.value > 0) {
+          void loadFavorites()
+        } else if (favoritesTotal.value === 0) {
+          favoritesPage.value = 1
+        }
+      }
+    }
+  }
 }
-
 function removeOne(id: string): void {
+  if (favoritesForbidden.value || isFavoritePending(id)) return
   void removeFavorites([id])
 }
 
-function removeSelected(): void {
-  if (selectedIds.value.length === 0) return
+function confirmBatchRemove(): void {
   void removeFavorites([...selectedIds.value])
+}
+
+function retryFailedFavorites(): void {
+  if (favoritesForbidden.value || favoriteRemoving.value) return
+  const retryable = retryableFavoriteFailures.value.map((op) => op.id)
+  if (retryable.length === 0) return
+  void removeFavorites(retryable)
 }
 
 // ── 浏览历史 ───────────────────────────────────────────
 async function clearHistory(): Promise<void> {
+  if (historyForbidden.value || historyClearing.value) return
+  historyClearing.value = true
+  historyActionError.value = ''
   try {
     await clearHistoryApi()
+    historyController?.abort()
+    historyController = null
+    historyRequestId += 1
     history.value = []
     historyTotal.value = 0
     historyPage.value = 1
+    historyLoaded.value = true
+    historyStale.value = false
+    historyError.value = ''
+    historyForbidden.value = 0
+    confirmingClearHistory.value = false
     flash('浏览历史已清空')
   } catch (error) {
-    flash(`清空失败：${describeError(error)}`)
+    historyActionError.value = `清空失败：${describeError(error)}`
+    flash(historyActionError.value)
+  } finally {
+    historyClearing.value = false
   }
 }
 
@@ -440,22 +960,109 @@ const TABS: { key: TabKey; label: string }[] = [
     </el-tabs>
 
     <!-- 我的收藏 -->
-    <div v-if="activeTab === 'favorites'" class="panel">
+    <div
+      v-if="activeTab === 'favorites'"
+      class="panel"
+      :data-state="favoritesState"
+      :aria-busy="favoritesLoading"
+    >
+      <p v-if="favoritesRefreshing" class="panel__status" role="status" aria-live="polite">
+        正在刷新收藏列表…
+      </p>
       <el-alert
-        v-if="favoritesError"
-        :title="favoritesError"
+        v-if="favoritesError && favoritesState !== 'forbidden'"
+        :title="favoritesStale ? '更新失败，显示上次结果' : '收藏列表加载失败'"
+        :description="favoritesError"
         type="error"
         show-icon
         :closable="false"
         class="profile__notify"
       />
-      <el-skeleton v-if="favoritesLoading" :rows="3" animated />
-      <div v-if="favorites.length" class="panel__toolbar">
+      <template v-if="favoritesState === 'forbidden'">
+        <el-alert
+          :title="favoritesError"
+          :description="
+            favoritesForbidden === 401 ? '请重新登录后重试。' : '请联系管理员开通收藏查看权限。'
+          "
+          type="error"
+          show-icon
+          :closable="false"
+          class="profile__notify"
+        />
+        <el-button v-if="favoritesForbidden === 401" type="primary" @click="goLogin">
+          重新登录
+        </el-button>
+      </template>
+      <p
+        v-if="favoritesForbidden && favoritesLoaded"
+        class="panel__status"
+        role="status"
+        aria-live="polite"
+      >
+        权限已失效，以下为上次加载结果（只读），不可取消收藏或翻页。
+      </p>
+      <el-skeleton v-if="favoritesState === 'initialLoading'" :rows="3" animated />
+      <p
+        v-if="favoriteActionMessage"
+        class="op-result"
+        :class="`op-result--${favoriteActionTone}`"
+        role="status"
+        aria-live="polite"
+      >
+        {{ favoriteActionMessage }}
+      </p>
+      <div v-if="favorites.length && !favoritesForbidden" class="panel__toolbar">
         <el-checkbox :model-value="allSelected" @change="toggleSelectAll">
-          全选本页（共 {{ favoritesTotal }} 条）
+          全选当前页（本页 {{ favorites.length }} 条 / {{ favoritesTotalText }}，不会选择其它页）
         </el-checkbox>
-        <el-button type="danger" :disabled="selectedIds.length === 0" @click="removeSelected">
-          批量取消收藏（{{ selectedIds.length }}）
+        <template v-if="!confirmingBatchRemove">
+          <el-button
+            type="danger"
+            :disabled="selectedIds.length === 0 || favoriteRemoving"
+            @click="confirmingBatchRemove = true"
+          >
+            批量取消收藏（{{ selectedIds.length }}）
+          </el-button>
+        </template>
+        <template v-else>
+          <span class="confirm-text" role="alert">
+            确认取消收藏选中的 {{ selectedIds.length }} 条？此操作可在详情页重新收藏。
+          </span>
+          <el-button type="danger" :loading="favoriteRemoving" @click="confirmBatchRemove">
+            确认取消
+          </el-button>
+          <el-button :disabled="favoriteRemoving" @click="confirmingBatchRemove = false">
+            取消
+          </el-button>
+        </template>
+      </div>
+
+      <div v-if="failedFavoriteOps.length && !favoritesForbidden" class="failed-ops" role="alert">
+        <p class="failed-ops__title">
+          以下 {{ failedFavoriteOps.length }} 条未能取消，可单独重试：
+        </p>
+        <ul class="failed-ops__list">
+          <li v-for="op in failedFavoriteOps" :key="op.id" class="failed-ops__item">
+            <span class="failed-ops__name">{{ op.title }}</span>
+            <span class="failed-ops__reason">{{ op.reason }}</span>
+            <el-button
+              v-if="op.retryable !== false"
+              link
+              type="primary"
+              :disabled="isFavoritePending(op.id)"
+              @click="removeOne(op.id)"
+            >
+              重试
+            </el-button>
+          </li>
+        </ul>
+        <el-button
+          v-if="retryableFavoriteFailures.length > 0"
+          size="small"
+          :disabled="favoriteRemoving"
+          @click="retryFailedFavorites"
+        >
+          重试失败项（{{ retryableFavoriteFailures.length }}）
         </el-button>
       </div>
 
@@ -464,6 +1071,7 @@ const TABS: { key: TabKey; label: string }[] = [
           <el-checkbox
             :model-value="selectedIds.includes(item.article_id)"
             :aria-label="`选择 ${item.title}`"
+            :disabled="isFavoritePending(item.article_id) || Boolean(favoritesForbidden)"
             @change="toggleSelect(item.article_id)"
           />
           <RouterLink :to="{ name: 'article', params: { id: item.article_id } }" class="list__link">
@@ -473,43 +1081,109 @@ const TABS: { key: TabKey; label: string }[] = [
               {{ item.source }} · 收藏于 {{ formatRelativeTime(item.favorited_at) }}
             </span>
           </RouterLink>
-          <el-button link type="primary" @click="removeOne(item.article_id)">取消收藏</el-button>
+          <el-button
+            link
+            type="primary"
+            :loading="isFavoritePending(item.article_id)"
+            :disabled="isFavoritePending(item.article_id) || Boolean(favoritesForbidden)"
+            :aria-label="`取消收藏 ${item.title}`"
+            @click="removeOne(item.article_id)"
+          >
+            {{ isFavoritePending(item.article_id) ? '取消中…' : '取消收藏' }}
+          </el-button>
         </li>
       </ul>
 
       <EmptyState
-        v-else-if="!favoritesLoading && !favoritesError"
+        v-else-if="favoritesState === 'empty'"
         variant="no-data"
         title="还没有收藏任何公告"
         description="在公告详情页点「收藏」即可加入这里。"
       />
 
       <AppPager
-        v-if="favoritesTotal > 0"
+        v-if="favoritesTotal > 0 && !favoritesForbidden"
         :page="favoritesPage"
-        :total-pages="favoritesTotalPages"
+        :total-pages="favoritesBasePages"
         :page-size="favoritesPageSize"
         :page-size-options="PAGE_SIZE_OPTIONS"
         :total="favoritesTotal"
+        :total-scope="favoritesTotalScope"
+        :has-more="favoritesHasMore"
         @update:page="changeFavoritesPage"
         @update:page-size="changeFavoritesPageSize"
       />
     </div>
 
     <!-- 浏览历史 -->
-    <div v-else-if="activeTab === 'history'" class="panel">
+    <div
+      v-else-if="activeTab === 'history'"
+      class="panel"
+      :data-state="historyState"
+      :aria-busy="historyLoading"
+    >
+      <p v-if="historyRefreshing" class="panel__status" role="status" aria-live="polite">
+        正在刷新浏览历史…
+      </p>
       <el-alert
-        v-if="historyError"
-        :title="historyError"
+        v-if="historyError && historyState !== 'forbidden'"
+        :title="historyStale ? '更新失败，显示上次结果' : '浏览历史加载失败'"
+        :description="historyError"
         type="error"
         show-icon
         :closable="false"
         class="profile__notify"
       />
-      <el-skeleton v-if="historyLoading" :rows="3" animated />
+      <template v-if="historyState === 'forbidden'">
+        <el-alert
+          :title="historyError"
+          :description="
+            historyForbidden === 401 ? '请重新登录后重试。' : '请联系管理员开通浏览历史查看权限。'
+          "
+          type="error"
+          show-icon
+          :closable="false"
+          class="profile__notify"
+        />
+        <el-button v-if="historyForbidden === 401" type="primary" @click="goLogin">
+          重新登录
+        </el-button>
+      </template>
+      <p
+        v-if="historyForbidden && historyLoaded"
+        class="panel__status"
+        role="status"
+        aria-live="polite"
+      >
+        权限已失效，以下为上次加载结果（只读），不可清空历史或翻页。
+      </p>
+      <el-alert
+        v-if="historyActionError"
+        :title="historyActionError"
+        type="error"
+        show-icon
+        :closable="false"
+        class="profile__notify"
+      />
+      <el-skeleton v-if="historyState === 'initialLoading'" :rows="3" animated />
       <div v-if="history.length" class="panel__toolbar">
-        <span class="panel__hint">最近浏览 {{ historyTotal }} 条（按时间倒序）</span>
-        <el-button type="danger" plain @click="clearHistory">清空历史</el-button>
+        <span class="panel__hint">{{ historyHintText }}（按时间倒序）</span>
+        <template v-if="!historyForbidden">
+          <template v-if="!confirmingClearHistory">
+            <el-button type="danger" plain @click="confirmingClearHistory = true">
+              清空历史
+            </el-button>
+          </template>
+          <template v-else>
+            <span class="confirm-text" role="alert">确认清空全部浏览历史？该操作不可撤销。</span>
+            <el-button type="danger" :loading="historyClearing" @click="clearHistory">
+              确认清空
+            </el-button>
+            <el-button :disabled="historyClearing" @click="confirmingClearHistory = false">
+              取消
+            </el-button>
+          </template>
+        </template>
       </div>
 
       <ul v-if="history.length" class="list">
@@ -525,19 +1199,21 @@ const TABS: { key: TabKey; label: string }[] = [
       </ul>
 
       <EmptyState
-        v-else-if="!historyLoading && !historyError"
+        v-else-if="historyState === 'empty'"
         variant="no-data"
         title="还没有浏览记录"
         description="浏览过的公告会自动记录在这里。"
       />
 
       <AppPager
-        v-if="historyTotal > 0"
+        v-if="historyTotal > 0 && !historyForbidden"
         :page="historyPage"
-        :total-pages="historyTotalPages"
+        :total-pages="historyBasePages"
         :page-size="historyPageSize"
         :page-size-options="PAGE_SIZE_OPTIONS"
         :total="historyTotal"
+        :total-scope="historyTotalScope"
+        :has-more="historyHasMore"
         @update:page="changeHistoryPage"
         @update:page-size="changeHistoryPageSize"
       />
@@ -1025,6 +1701,84 @@ const TABS: { key: TabKey; label: string }[] = [
 
 .rules__item--ok {
   color: var(--color-success);
+}
+
+.panel__status {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.confirm-text {
+  color: var(--color-error);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+}
+
+.op-result {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-base);
+  font-size: var(--font-size-sm);
+}
+
+.op-result--success {
+  background: var(--color-success-bg);
+  color: var(--color-success);
+}
+
+.op-result--warning {
+  background: var(--color-warning-bg);
+  color: var(--color-warning);
+}
+
+.op-result--error {
+  background: var(--color-error-bg);
+  color: var(--color-error);
+}
+
+.failed-ops {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--color-error);
+  border-radius: var(--radius-card);
+  background: var(--color-error-bg);
+  color: var(--color-error);
+  font-size: var(--font-size-sm);
+}
+
+.failed-ops__title {
+  margin: 0;
+  font-weight: var(--font-weight-medium);
+}
+
+.failed-ops__list {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.failed-ops__item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.failed-ops__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.failed-ops__reason {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-xs);
 }
 
 @media (max-width: 768px) {

@@ -17,9 +17,12 @@
 
 :root {
   /* ── 品牌色 ───────────────────────────────────────── */
-  --color-primary: #1890ff;
-  --color-primary-hover: #40a9ff;
-  --color-primary-active: #096dd9;
+
+  /* WCAG AA: primary/functional colors darkened from the original brand palette so
+     text on white, page gray and light tint backgrounds all reach >= 4.5:1. */
+  --color-primary: #0958d9;
+  --color-primary-hover: #0747b8;
+  --color-primary-active: #003eb3;
 
   /* 悬浮态更浅的一档，用于二级悬浮（如悬浮在已选中项上） */
   --color-primary-light: #69c0ff;
@@ -27,18 +30,18 @@
   --color-primary-bg-hover: #bae0ff;
 
   /* ── 功能色 ───────────────────────────────────────── */
-  --color-success: #52c41a;
+  --color-success: #237804;
   --color-success-bg: #f6ffed;
-  --color-warning: #faad14;
+  --color-warning: #874d00;
   --color-warning-bg: #fffbe6;
-  --color-error: #ff4d4f;
+  --color-error: #cf1322;
   --color-error-bg: #fff1f0;
 
   /* ── 中性灰阶 ─────────────────────────────────────── */
   --color-text: #262626;
   --color-text-secondary: #595959;
-  --color-text-muted: #8c8c8c;
-  --color-text-disabled: #bfbfbf;
+  --color-text-muted: #595959;
+  --color-text-disabled: #666;
   --color-text-inverse: #fff;
   --color-border: #d9d9d9;
   --color-split: #f0f0f0;

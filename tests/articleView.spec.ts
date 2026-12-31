@@ -13,6 +13,7 @@ import type { ArticleDetail } from '@/api/article'
 import type { ArticleListItem } from '@/api/articles'
 import ArticleCard from '@/components/ArticleCard.vue'
 import { useAuthStore } from '@/stores/auth'
+import { HttpError } from '@/api/http'
 
 const getArticle = vi.fn()
 const getChecklist = vi.fn()
@@ -102,7 +103,9 @@ function listItem(id: string): ArticleListItem {
     body: null,
     tags: [],
     relevance_score: 0.88,
-    relevance_reason: '同分类高相关公告，含截止时间。',
+    value_score: 0.88,
+    value_band: 'high',
+    relevance_reason: '同分类高价值公告，含截止时间。',
   }
 }
 
@@ -296,16 +299,18 @@ describe('ArticleView 关键要素', () => {
   })
 })
 
-describe('ArticleView 相关度展示', () => {
-  it('高相关展示 AI 要素摘要，并保留关键信息卡', async () => {
+describe('ArticleView 价值展示', () => {
+  it('高价值展示 AI 要素摘要，并保留关键信息卡', async () => {
     getArticle.mockResolvedValue(detail())
     const wrapper = await mountView()
     expect(wrapper.text()).toContain('AI 要素摘要')
     expect(wrapper.text()).toContain('含申报截止时间与资助额度')
+    expect(wrapper.text()).toContain('仅高价值公告展示')
+    expect(wrapper.text()).not.toContain('相关度')
     expect(wrapper.find('.fields').exists()).toBe(true)
   })
 
-  it('低相关不展示 AI 要素摘要，但关键信息仍照常展示', async () => {
+  it('低价值不展示 AI 要素摘要，但关键信息仍照常展示', async () => {
     getArticle.mockResolvedValue(
       detail({ relevance_score: 0.5, relevance_reason: '一般性政策动态。' }),
     )
@@ -314,11 +319,34 @@ describe('ArticleView 相关度展示', () => {
     expect(wrapper.find('.fields').exists()).toBe(true)
   })
 
-  it('高相关但摘要只有空白字符时不渲染空摘要卡', async () => {
+  it('高价值但摘要只有空白字符时不渲染空摘要卡', async () => {
     getArticle.mockResolvedValue(detail({ relevance_score: 0.95, relevance_reason: '   ' }))
     const wrapper = await mountView()
     expect(wrapper.text()).not.toContain('AI 要素摘要')
     expect(wrapper.find('.fields').exists()).toBe(true)
+  })
+
+  it('详情优先使用 value_score 与 value_band 展示价值徽标与摘要', async () => {
+    getArticle.mockResolvedValue(
+      detail({ relevance_score: 0.3, value_score: 0.45, value_band: 'high' }),
+    )
+    const wrapper = await mountView()
+    expect(wrapper.text()).toContain('AI 要素摘要')
+    expect(wrapper.text()).toContain('含申报截止时间与资助额度')
+    const badge = wrapper.findAll('.head__meta .score')[0]!
+    expect(badge.text()).toContain('价值')
+    expect(badge.text()).toContain('45')
+    expect(badge.classes()).toContain('score--high')
+  })
+
+  it('服务端档位非 high 时即使 value_score ≥80 也不展示摘要', async () => {
+    getArticle.mockResolvedValue(
+      detail({ relevance_score: 0.95, value_score: 0.95, value_band: 'medium' }),
+    )
+    const wrapper = await mountView()
+    expect(wrapper.text()).not.toContain('AI 要素摘要')
+    const badge = wrapper.findAll('.head__meta .score')[0]!
+    expect(badge.classes()).toContain('score--medium')
   })
 })
 
@@ -356,7 +384,7 @@ describe('ArticleView 正文与收藏', () => {
     const button = wrapper.find('.head__actions .btn')
     expect(button.text()).toContain('已收藏')
 
-    removeFavorite.mockResolvedValue(undefined)
+    removeFavorite.mockResolvedValue({ removed: true })
     await button.trigger('click')
     await flushPromises()
     expect(removeFavorite).toHaveBeenCalledWith('a1')
@@ -385,7 +413,8 @@ describe('ArticleView 相关公告', () => {
     expect(wrapper.text()).not.toContain('同分类公告 a1')
     const relatedCards = wrapper.findAllComponents(ArticleCard)
     expect(relatedCards[0]!.props('score')).toBe(0.88)
-    expect(relatedCards[0]!.props('summary')).toContain('同分类高相关公告')
+    expect(relatedCards[0]!.props('valueBand')).toBe('high')
+    expect(relatedCards[0]!.props('summary')).toContain('同分类高价值公告')
   })
 
   it('没有分类时不请求推荐，也不渲染整块', async () => {
@@ -494,7 +523,11 @@ describe('ArticleView 申报清单', () => {
     expect(button).toBeTruthy()
     await button!.trigger('click')
     await flushPromises()
-    expect(generateChecklist).toHaveBeenCalledWith('a1', false)
+    expect(generateChecklist).toHaveBeenCalledWith(
+      'a1',
+      false,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
     const dialog = wrapper.find('[role="dialog"]')
     expect(dialog.exists()).toBe(true)
     expect(dialog.text()).toContain('准备营业执照副本')
@@ -509,7 +542,11 @@ describe('ArticleView 申报清单', () => {
     expect(button).toBeTruthy()
     await button!.trigger('click')
     await flushPromises()
-    expect(generateChecklist).toHaveBeenCalledWith('a1', true)
+    expect(generateChecklist).toHaveBeenCalledWith(
+      'a1',
+      true,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
   })
 
   it('生成失败时在清单卡片内显示后端错误，不把整页打回错误态', async () => {
@@ -539,7 +576,10 @@ describe('ArticleView 申报清单', () => {
     getArticle.mockResolvedValue(projectDetailWithoutTag())
     getChecklist.mockResolvedValue(checklist)
     const wrapper = await mountView()
-    expect(getChecklist).toHaveBeenCalledWith('a1')
+    expect(getChecklist).toHaveBeenCalledWith(
+      'a1',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
     expect(wrapper.text()).toContain('申报准备清单')
     expect(wrapper.text()).toContain('准备营业执照副本')
   })
@@ -578,7 +618,11 @@ describe('ArticleView 申报清单', () => {
     expect(button).toBeTruthy()
     await button!.trigger('click')
     await flushPromises()
-    expect(generateChecklist).toHaveBeenCalledWith('a1', true)
+    expect(generateChecklist).toHaveBeenCalledWith(
+      'a1',
+      true,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
   })
 
   it('生成期间切换文章时丢弃上一篇文章的迟到响应', async () => {
@@ -664,5 +708,129 @@ describe('ArticleView 申报清单', () => {
       false,
     )
     expect(wrapper.text()).toContain('暂无法生成清单')
+  })
+})
+
+function projectFixture() {
+  return detail({
+    category: 'project_application',
+    extractions: {
+      project_application: {
+        deadline: { value: '2026-11-30', raw_text: null, confidence: 0.9, verified: true },
+      },
+    },
+    tags: [{ tag: 'project_application', confidence: 0.9, evidence: '申报', engine: 'llm' }],
+  })
+}
+
+describe('ArticleView：取消请求与清单 404 业务码', () => {
+  it('清单接口 40401 文章不存在不会被吞成空清单，显示清单错误且正文保留', async () => {
+    getArticle.mockResolvedValue(projectFixture())
+    getChecklist.mockRejectedValue(
+      new HttpError(404, '文章不存在', { code: 40401, machineCode: 'article_not_found' }),
+    )
+    const wrapper = await mountView()
+    await flushPromises()
+    expect(wrapper.find('.card__error').text()).toContain('文章不存在')
+    expect(wrapper.text()).toContain('第一段正文')
+  })
+
+  it('清单接口取消错误不显示为失败；其它错误（如 500）显示提示', async () => {
+    getArticle.mockResolvedValue(projectFixture())
+    getChecklist.mockRejectedValueOnce(new HttpError(0, '请求已取消', { machineCode: 'canceled' }))
+    const first = await mountView()
+    await flushPromises()
+    expect(first.find('.card__error').exists()).toBe(false)
+    first.unmount()
+
+    getChecklist.mockRejectedValueOnce(new HttpError(500, '清单服务异常'))
+    const second = await mountView()
+    await flushPromises()
+    expect(second.find('.card__error').text()).toContain('清单服务异常')
+  })
+
+  it('加载详情失败显示错误页，点击「重新加载」成功恢复', async () => {
+    getArticle.mockRejectedValueOnce(new Error('后端不可用'))
+    const { wrapper } = await mountViewWithRouter()
+    expect(wrapper.text()).toContain('公告加载失败')
+    expect(wrapper.text()).toContain('后端不可用')
+    getArticle.mockResolvedValue(detail())
+    const retry = wrapper.findAll('button').find((node) => node.text().includes('重新加载'))
+    expect(retry).toBeTruthy()
+    await retry!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('关于组织申报2026年度科技型中小企业技术创新项目的通知')
+  })
+
+  it('收藏新增/取消失败显示内联错误且不错误翻转状态；成功后再次点击可取消', async () => {
+    getArticle.mockResolvedValue(detail({ is_favorite: false }))
+    addFavorite.mockRejectedValueOnce(new Error('收藏服务不可用'))
+    const wrapper = await mountView()
+    const button = wrapper.find('.head__actions .btn')
+    expect(button.text()).not.toContain('已收藏')
+    await button.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('收藏服务不可用')
+    expect(button.text()).not.toContain('已收藏')
+
+    addFavorite.mockResolvedValueOnce(undefined)
+    await button.trigger('click')
+    await flushPromises()
+    expect(addFavorite).toHaveBeenCalledWith('a1')
+    expect(button.text()).toContain('已收藏')
+    expect(wrapper.text()).not.toContain('收藏服务不可用')
+
+    removeFavorite.mockRejectedValueOnce(new Error('取消收藏失败'))
+    await button.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('取消收藏失败')
+    expect(button.text()).toContain('已收藏')
+  })
+
+  it('切换文章和卸载时中止在途详情/清单请求，迟到响应不覆盖新文章', async () => {
+    let resolveFirst: (value: unknown) => void = () => {}
+    let firstSignal: AbortSignal | undefined
+    getArticle.mockImplementationOnce((_id: string, options?: { signal?: AbortSignal }) => {
+      firstSignal = options?.signal
+      return new Promise((resolve) => {
+        resolveFirst = resolve
+      })
+    })
+    getArticle.mockResolvedValueOnce(detail({ article_id: 'a2', title: '第二篇文章' }))
+    getChecklist.mockResolvedValue(null)
+    listTags.mockResolvedValue([])
+    const { wrapper, router } = await mountViewWithRouter('/article/a1')
+    expect(firstSignal).toBeInstanceOf(AbortSignal)
+    expect(firstSignal?.aborted).toBe(false)
+    await router.push('/article/a2')
+    await flushPromises()
+    expect(firstSignal?.aborted).toBe(true)
+    expect(wrapper.text()).toContain('第二篇文章')
+    resolveFirst(detail({ article_id: 'a1', title: '迟到的第一篇文章' }))
+    await flushPromises()
+    expect(wrapper.text()).toContain('第二篇文章')
+    expect(wrapper.text()).not.toContain('迟到的第一篇文章')
+    wrapper.unmount()
+  })
+
+  it('卸载时中止在途的清单生成请求，不显示错误', async () => {
+    getArticle.mockResolvedValue(projectFixture())
+    getChecklist.mockResolvedValue(null)
+    let actionSignal: AbortSignal | undefined
+    generateChecklist.mockImplementation(
+      (_id: string, _force: boolean, options?: { signal?: AbortSignal }) => {
+        actionSignal = options?.signal
+        return new Promise(() => {})
+      },
+    )
+    const wrapper = await mountView()
+    const button = wrapper.findAll('button').find((node) => node.text() === '生成申报清单')
+    expect(button).toBeTruthy()
+    await button!.trigger('click')
+    await flushPromises()
+    expect(actionSignal).toBeInstanceOf(AbortSignal)
+    expect(actionSignal?.aborted).toBe(false)
+    wrapper.unmount()
+    expect(actionSignal?.aborted).toBe(true)
   })
 })

@@ -25,9 +25,11 @@ export function resetTagCache(): void {
   cache = null
 }
 
-export async function listTags(): Promise<TagDef[]> {
+export async function listTags(options: { signal?: AbortSignal } = {}): Promise<TagDef[]> {
   if (cache) return cache
-  const res = await http.get<TagsResponse>('/v1/tags')
+  const res = options.signal
+    ? await http.get<TagsResponse>('/v1/tags', { signal: options.signal })
+    : await http.get<TagsResponse>('/v1/tags')
   const list = res.data ?? []
   cache = list
   return list

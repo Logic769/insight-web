@@ -1,6 +1,14 @@
 /** 单元测试：src/utils/storage.ts —— 隐私模式与配额异常必须被兜住 */
 import { describe, expect, it, vi } from 'vitest'
-import { readJson, readText, removeKey, writeJson, writeText } from '@/utils/storage'
+import {
+  readJson,
+  readText,
+  removeKey,
+  removeKeysWithPrefix,
+  writeJson,
+  writeText,
+} from '@/utils/storage'
+import { clearSearchHistoryStorage, searchHistoryKey } from '@/utils/storageKeys'
 
 describe('readJson / writeJson', () => {
   it('写入后能读回同一个对象', () => {
@@ -54,5 +62,45 @@ describe('removeKey', () => {
 
   it('删除不存在的键不抛错', () => {
     expect(() => removeKey('never')).not.toThrow()
+  })
+
+  it('removeKeysWithPrefix 只删除匹配前缀的键', () => {
+    localStorage.setItem('history.1', 'a')
+    localStorage.setItem('history.2', 'b')
+    localStorage.setItem('other', 'c')
+    removeKeysWithPrefix('history.')
+    expect(localStorage.getItem('history.1')).toBeNull()
+    expect(localStorage.getItem('history.2')).toBeNull()
+    expect(localStorage.getItem('other')).toBe('c')
+  })
+
+  it('removeKeysWithPrefix 在存储异常时静默兜住', () => {
+    const spy = vi.spyOn(Storage.prototype, 'key').mockImplementation(() => {
+      throw new DOMException('denied', 'SecurityError')
+    })
+    expect(() => removeKeysWithPrefix('x')).not.toThrow()
+    spy.mockRestore()
+  })
+})
+
+describe('searchHistoryKey / clearSearchHistoryStorage', () => {
+  it('按用户 id 生成命名空间键，未登录用基础键', () => {
+    expect(searchHistoryKey(1)).toBe('insight-web.search.history.1')
+    expect(searchHistoryKey('alice')).toBe('insight-web.search.history.alice')
+    expect(searchHistoryKey(null)).toBe('insight-web.search.history')
+    expect(searchHistoryKey(undefined)).toBe('insight-web.search.history')
+    expect(searchHistoryKey('')).toBe('insight-web.search.history')
+  })
+
+  it('清空所有用户命名空间与旧设备级历史', () => {
+    localStorage.setItem('insight-web.search.history', '["legacy"]')
+    localStorage.setItem(searchHistoryKey(1), '["a"]')
+    localStorage.setItem(searchHistoryKey(2), '["b"]')
+    localStorage.setItem('insight-web.auth.token', 'keep')
+    clearSearchHistoryStorage()
+    expect(localStorage.getItem('insight-web.search.history')).toBeNull()
+    expect(localStorage.getItem(searchHistoryKey(1))).toBeNull()
+    expect(localStorage.getItem(searchHistoryKey(2))).toBeNull()
+    expect(localStorage.getItem('insight-web.auth.token')).toBe('keep')
   })
 })

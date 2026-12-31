@@ -3,18 +3,19 @@
  * 首页。
  * 对照规范 2.2.1（二）模块二：
  * （1）顶部导航：Logo / 当前时间 / 头像下拉 —— 见 components/AppNav.vue
- * （2）3 个数据概览卡片：今日新增公告数、近 7 天高相关度公告、待办申报事项，每 5 分钟自动刷新
+ * （2）3 个数据概览卡片：今日新增公告数、近 7 天高价值公告、待办申报事项，每 5 分钟自动刷新
  * （3）快捷入口：分类浏览、关键词检索、申报清单生成、个人中心
  * （4）Top10 个性化推荐：登录按关注领域/收藏/浏览记录画像，匿名按内容质量与新鲜度
  * （5）消息通知铃铛 —— 见 components/AppNav.vue
  * （6）侧边栏折叠/展开 —— 见 components/AppNav.vue
  * （7）全局搜索框 —— 见 components/AppNav.vue
  *
- * 数据来源说明：后台没有全库时间范围统计接口，"今日新增"与"近 7 天高相关度"仍取
- * 最新 100 篇在本地统计（卡片 hint 已注明口径）；待办与推荐分别来自 GET /v1/todos
- * 和 GET /v1/recommendations，由后端按截止时间与画像/内容质量排序。
+ * WP7 区块状态：公告列表 / 分类分布 / 推荐 / 待办四个数据块各自维护
+ * initialLoading / refreshing / loaded / empty / partial / error 状态与独立重试；
+ * 公告块先到达即可用，慢区块只显示局部骨架。刷新失败时保留已加载数据并提示
+ * 「更新失败，显示上次结果」，不把网络错误渲染成空列表。
  */
-import { computed, markRaw, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, markRaw, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { Document, FolderOpened, Search, User } from '@element-plus/icons-vue'
 import { categoryStats, listCategories } from '@/api/category'
@@ -25,18 +26,22 @@ import {
   type RecommendationItem,
   type TodoItem,
 } from '@/api/dashboard'
+import { HttpError, isCanceledError } from '@/api/http'
+import {
+  forbiddenHint,
+  forbiddenMessage,
+  forbiddenStatusOf,
+  type PageState,
+} from '@/utils/pageState'
 import { categoryName } from '@/constants/categories'
 import EmptyState from '@/components/EmptyState.vue'
 import ScoreBadge from '@/components/ScoreBadge.vue'
 import SkeletonList from '@/components/SkeletonList.vue'
 import { displayPublishedAt, formatRelativeTime } from '@/utils/format'
 import { isYmd } from '@/utils/dateRange'
-import { isHighRelevance } from '@/utils/relevance'
+import { isHighValue, resolveValueScore } from '@/utils/relevance'
 
 const router = useRouter()
-
-const loading = ref(true)
-const error = ref('')
 
 /** Top10 推荐（后端按画像/内容质量打分后排序） */
 const recommendations = ref<RecommendationItem[]>([])
@@ -51,81 +56,261 @@ const latest = ref<ArticleListItem[]>([])
 const totalArticles = ref(0)
 const categoryCounts = ref<{ id: string; name: string; count: number }[]>([])
 
-/** 最近一次刷新时间，页面上展示，让人知道数据新不新 */
+/** 最近一次成功刷新时间，页面上展示，让人知道数据新不新 */
 const refreshedAt = ref('')
 
-/** 首次加载是否完成：加载中卡片显示占位而不是 0，避免把「还没加载」当成「真的是 0」 */
-const initialLoaded = ref(false)
-/** 最近一次刷新里哪些数据块失败了：卡片按块显示占位/提示，而不是显示 0 或空态 */
-const failedParts = ref<string[]>([])
+type BlockKey = 'articles' | 'distribution' | 'recommendations' | 'todos'
+interface BlockState {
+  loading: boolean
+  loaded: boolean
+  refreshing: boolean
+  error: string
+  stale: boolean
+  /** 结构化权限态：401/403 来自 HttpError.status，不靠文案推断 */
+  forbidden: 401 | 403 | 0
+}
+function emptyBlock(): BlockState {
+  return { loading: false, loaded: false, refreshing: false, error: '', stale: false, forbidden: 0 }
+}
+const articlesBlock = reactive<BlockState>(emptyBlock())
+const distributionBlock = reactive<BlockState>(emptyBlock())
+const recommendationsBlock = reactive<BlockState>(emptyBlock())
+const todosBlock = reactive<BlockState>(emptyBlock())
+const blocks: Record<BlockKey, BlockState> = {
+  articles: articlesBlock,
+  distribution: distributionBlock,
+  recommendations: recommendationsBlock,
+  todos: todosBlock,
+}
+const controllers: Record<BlockKey, AbortController | null> = {
+  articles: null,
+  distribution: null,
+  recommendations: null,
+  todos: null,
+}
+const seqs: Record<BlockKey, number> = {
+  articles: 0,
+  distribution: 0,
+  recommendations: 0,
+  todos: 0,
+}
+const inFlight: Record<BlockKey, boolean> = {
+  articles: false,
+  distribution: false,
+  recommendations: false,
+  todos: false,
+}
 
 /** 每 5 分钟自动刷新（规范模块二（2）） */
 const REFRESH_INTERVAL_MS = 5 * 60 * 1000
 let refreshTimer: ReturnType<typeof setInterval> | null = null
 
-async function load(): Promise<void> {
-  loading.value = !initialLoaded.value
-  error.value = ''
-  // 分块降级：推荐/待办单独失败时，概览卡片与另一块照常展示，不让整页空白
-  const [pageResult, statsResult, categoriesResult, recResult, todoResult] =
-    await Promise.allSettled([
-      listArticles({ limit: 100, offset: 0 }),
-      categoryStats(),
-      listCategories(),
-      listRecommendations(10),
-      listTodos(5),
-    ])
-  const failed: string[] = []
+function blockState(block: BlockState, hasData = true): PageState {
+  if (block.forbidden) return 'forbidden'
+  if (block.loading && !block.loaded) return 'initialLoading'
+  if (block.refreshing) return 'refreshing'
+  if (block.stale) return 'partial'
+  if (block.error && !block.loaded) return 'error'
+  if (block.loaded && !hasData) return 'empty'
+  if (block.loaded) return 'loaded'
+  return 'initialLoading'
+}
+const articlesState = computed(() => blockState(articlesBlock))
+const distributionState = computed(() =>
+  blockState(distributionBlock, categoryCounts.value.length > 0),
+)
+const recommendationsState = computed(() =>
+  blockState(recommendationsBlock, recommendations.value.length > 0),
+)
+const todosState = computed(() => blockState(todosBlock, todos.value.length > 0))
+
+function describeBlockError(error: unknown): string {
+  if (error instanceof HttpError) return error.message
+  return error instanceof Error ? error.message : '加载失败'
+}
+
+function blockedMessage(status: 401 | 403): string {
+  return forbiddenMessage(status, '首页数据')
+}
+
+function startBlock(
+  key: BlockKey,
+  force: boolean,
+): { seq: number; controller: AbortController } | null {
+  if (inFlight[key] && !force) return null
+  if (force) controllers[key]?.abort()
+  const block = blocks[key]
+  const controller = new AbortController()
+  controllers[key] = controller
+  const seq = ++seqs[key]
+  inFlight[key] = true
+  block.loading = true
+  block.refreshing = block.loaded
+  block.error = ''
+  block.forbidden = 0
+  return { seq, controller }
+}
+
+function markRefreshed(): void {
+  refreshedAt.value = new Date().toLocaleTimeString('zh-CN', {
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
+
+function finishBlock(
+  key: BlockKey,
+  seq: number,
+  controller: AbortController,
+  errorMessage: string,
+  forbidden: 401 | 403 | 0 = 0,
+): void {
+  if (seq !== seqs[key]) return
+  const block = blocks[key]
+  if (errorMessage) {
+    block.error = errorMessage
+    block.stale = block.loaded
+    block.forbidden = forbidden
+  } else {
+    block.error = ''
+    block.stale = false
+    block.forbidden = 0
+    block.loaded = true
+    markRefreshed()
+  }
+  block.loading = false
+  block.refreshing = false
+  inFlight[key] = false
+  if (controllers[key] === controller) controllers[key] = null
+}
+
+async function loadArticles(force = false): Promise<void> {
+  const started = startBlock('articles', force)
+  if (!started) return
+  const { seq, controller } = started
+  const signal = controller.signal
   try {
-    if (pageResult.status === 'fulfilled') {
-      latest.value = pageResult.value.items
-      totalArticles.value = pageResult.value.total
-    } else {
-      failed.push('公告列表')
-    }
-    if (recResult.status === 'fulfilled') {
-      recommendations.value = recResult.value.items
-      personalized.value = recResult.value.personalized
-    } else {
-      failed.push('推荐')
-    }
-    if (todoResult.status === 'fulfilled') {
-      todos.value = todoResult.value.items
-      todoTotal.value = todoResult.value.total
-    } else {
-      failed.push('待办')
-    }
-    if (categoriesResult.status === 'fulfilled' && statsResult.status === 'fulfilled') {
-      const categories = categoriesResult.value
-      const nameById = new Map(categories.map((item) => [item.id, item.name]))
-      categoryCounts.value = statsResult.value
-        .map((item) => ({
-          id: item.category,
-          name: nameById.get(item.category) ?? categoryName(item.category),
-          count: item.count,
-        }))
-        .sort((a, b) => b.count - a.count)
-    } else {
-      failed.push('分类分布')
-    }
-    failedParts.value = failed
-    if (failed.length) error.value = `部分数据加载失败：${failed.join('、')}`
-    // 全部失败时不刷新「数据更新于」，否则页面像是刚更新过
-    if (failed.length < 5) {
-      refreshedAt.value = new Date().toLocaleTimeString('zh-CN', {
-        hour: '2-digit',
-        minute: '2-digit',
-      })
-    }
-  } finally {
-    initialLoaded.value = true
-    loading.value = false
+    const page = await listArticles({ limit: 100, offset: 0, signal })
+    if (seq !== seqs.articles || signal.aborted) return
+    latest.value = page.items
+    totalArticles.value = page.total
+    finishBlock('articles', seq, controller, '')
+  } catch (error) {
+    if (seq !== seqs.articles || signal.aborted || isCanceledError(error)) return
+    const status = forbiddenStatusOf(error)
+    finishBlock(
+      'articles',
+      seq,
+      controller,
+      status ? blockedMessage(status) : describeBlockError(error),
+      status,
+    )
   }
 }
 
+async function loadDistribution(force = false): Promise<void> {
+  const started = startBlock('distribution', force)
+  if (!started) return
+  const { seq, controller } = started
+  const signal = controller.signal
+  const [statsResult, categoriesResult] = await Promise.allSettled([
+    categoryStats({ signal }),
+    listCategories({ signal }),
+  ])
+  if (seq !== seqs.distribution || signal.aborted) return
+  if (statsResult.status === 'fulfilled' && categoriesResult.status === 'fulfilled') {
+    const categories = categoriesResult.value
+    const nameById = new Map(categories.map((item) => [item.id, item.name]))
+    categoryCounts.value = statsResult.value
+      .map((item) => ({
+        id: item.category,
+        name: nameById.get(item.category) ?? categoryName(item.category),
+        count: item.count,
+      }))
+      .sort((a, b) => b.count - a.count)
+    finishBlock('distribution', seq, controller, '')
+    return
+  }
+  const rejected =
+    statsResult.status === 'rejected'
+      ? statsResult.reason
+      : categoriesResult.status === 'rejected'
+        ? categoriesResult.reason
+        : null
+  if (isCanceledError(rejected)) return
+  const status = forbiddenStatusOf(rejected)
+  finishBlock(
+    'distribution',
+    seq,
+    controller,
+    status ? blockedMessage(status) : describeBlockError(rejected),
+    status,
+  )
+}
+
+async function loadRecommendations(force = false): Promise<void> {
+  const started = startBlock('recommendations', force)
+  if (!started) return
+  const { seq, controller } = started
+  const signal = controller.signal
+  try {
+    const result = await listRecommendations(10, { signal })
+    if (seq !== seqs.recommendations || signal.aborted) return
+    recommendations.value = result.items
+    personalized.value = result.personalized
+    finishBlock('recommendations', seq, controller, '')
+  } catch (error) {
+    if (seq !== seqs.recommendations || signal.aborted || isCanceledError(error)) return
+    const status = forbiddenStatusOf(error)
+    finishBlock(
+      'recommendations',
+      seq,
+      controller,
+      status ? blockedMessage(status) : describeBlockError(error),
+      status,
+    )
+  }
+}
+
+async function loadTodos(force = false): Promise<void> {
+  const started = startBlock('todos', force)
+  if (!started) return
+  const { seq, controller } = started
+  const signal = controller.signal
+  try {
+    const result = await listTodos(5, { signal })
+    if (seq !== seqs.todos || signal.aborted) return
+    todos.value = result.items
+    todoTotal.value = result.total
+    finishBlock('todos', seq, controller, '')
+  } catch (error) {
+    if (seq !== seqs.todos || signal.aborted || isCanceledError(error)) return
+    const status = forbiddenStatusOf(error)
+    finishBlock(
+      'todos',
+      seq,
+      controller,
+      status ? blockedMessage(status) : describeBlockError(error),
+      status,
+    )
+  }
+}
+
+/** 四块并行加载；自动刷新时每块各自单飞，不重叠；人工刷新 force=true 中止旧请求取最新 */
+function loadAll(force = false): void {
+  void loadArticles(force)
+  void loadDistribution(force)
+  void loadRecommendations(force)
+  void loadTodos(force)
+}
+
+function refreshAll(): void {
+  loadAll(true)
+}
+
 onMounted(() => {
-  void load()
-  refreshTimer = setInterval(() => void load(), REFRESH_INTERVAL_MS)
+  loadAll()
+  refreshTimer = setInterval(() => loadAll(), REFRESH_INTERVAL_MS)
 })
 
 onBeforeUnmount(() => {
@@ -133,7 +318,69 @@ onBeforeUnmount(() => {
     clearInterval(refreshTimer)
     refreshTimer = null
   }
+  for (const key of Object.keys(blocks) as BlockKey[]) {
+    seqs[key] += 1
+    controllers[key]?.abort()
+    controllers[key] = null
+    inFlight[key] = false
+    blocks[key].loading = false
+    blocks[key].refreshing = false
+  }
 })
+
+// ── 汇总状态 ───────────────────────────────────────────
+const failedParts = computed(() => {
+  const parts: string[] = []
+  if (articlesBlock.error && !articlesBlock.loaded && !articlesBlock.forbidden)
+    parts.push('公告列表')
+  if (recommendationsBlock.error && !recommendationsBlock.loaded && !recommendationsBlock.forbidden)
+    parts.push('推荐')
+  if (todosBlock.error && !todosBlock.loaded && !todosBlock.forbidden) parts.push('待办')
+  if (distributionBlock.error && !distributionBlock.loaded && !distributionBlock.forbidden)
+    parts.push('分类分布')
+  return parts
+})
+const error = computed(() =>
+  failedParts.value.length ? `部分数据加载失败：${failedParts.value.join('、')}` : '',
+)
+const forbiddenParts = computed(() => {
+  const parts: string[] = []
+  if (articlesBlock.forbidden) parts.push('公告列表')
+  if (recommendationsBlock.forbidden) parts.push('推荐')
+  if (todosBlock.forbidden) parts.push('待办')
+  if (distributionBlock.forbidden) parts.push('分类分布')
+  return parts
+})
+const forbiddenStatus = computed<401 | 403 | 0>(() => {
+  const statuses = Object.values(blocks).map((block) => block.forbidden)
+  if (statuses.includes(401)) return 401
+  if (statuses.includes(403)) return 403
+  return 0
+})
+const homeState = computed<PageState>(() => {
+  const list = Object.values(blocks)
+  if (list.some((block) => block.forbidden)) return 'forbidden'
+  if (list.some((block) => block.loading && !block.loaded)) return 'initialLoading'
+  if (list.some((block) => block.refreshing)) return 'refreshing'
+  if (list.some((block) => block.stale)) return 'partial'
+  if (list.some((block) => block.error && !block.loaded)) return 'error'
+  if (list.every((block) => block.loaded)) {
+    const hasAnyData =
+      latest.value.length > 0 ||
+      recommendations.value.length > 0 ||
+      todos.value.length > 0 ||
+      categoryCounts.value.length > 0
+    return hasAnyData ? 'loaded' : 'empty'
+  }
+  return 'initialLoading'
+})
+const anyRefreshing = computed(() => Object.values(blocks).some((block) => block.refreshing))
+
+function goLogin(): void {
+  void router
+    .push({ path: '/login', query: { redirect: router.currentRoute.value.fullPath } })
+    .catch(() => undefined)
+}
 
 // ── 概览卡片 ───────────────────────────────────────────
 /** 本地时区的 YYYY-MM-DD；不能用 toISOString()，东八区 00:00–08:00 会算成前一天 */
@@ -164,24 +411,15 @@ function isWithinLastDays(value: string | null, days: number): boolean {
   return day >= localDateString(start) && day <= localDateString(now)
 }
 
-/** 规划书卡片口径：近 7 天文章级语义相关度 ≥80 分的公告数（最新 100 篇范围内滚动统计） */
-const highRelevanceCount = computed(
+/** 规划书卡片口径：近 7 天高价值公告数（优先 value_band=high，缺失回退显示分 ≥80；最新 100 篇范围内滚动统计） */
+const highValueCount = computed(
   () =>
-    latest.value.filter(
-      (item) => isWithinLastDays(item.published_at, 7) && isHighRelevance(item.relevance_score),
-    ).length,
+    latest.value.filter((item) => isWithinLastDays(item.published_at, 7) && isHighValue(item))
+      .length,
 )
 
 /** 待办申报事项：项目申报类里已提取到截止时间、且截止时间在未来的条数 */
 const pendingCount = computed(() => todoTotal.value)
-
-/** 每张卡片的数据来源是否可用：加载中显示占位，对应数据块失败时显示「—」而不是误导性的 0 */
-function cardValue(card: { key: string; value: number }): number | null {
-  if (!initialLoaded.value) return null
-  if (failedParts.value.includes('公告列表') && card.key !== 'pending') return null
-  if (failedParts.value.includes('待办') && card.key === 'pending') return null
-  return card.value
-}
 
 const cards = computed(() => [
   {
@@ -194,10 +432,10 @@ const cards = computed(() => [
   },
   {
     key: 'high',
-    label: '近 7 天高相关度公告',
-    value: highRelevanceCount.value,
+    label: '近 7 天高价值公告',
+    value: highValueCount.value,
     unit: '篇',
-    hint: '文章相关度 ≥80 分（最新 100 篇、近 7 天）',
+    hint: '高价值公告（最新 100 篇、近 7 天）',
     to: { name: 'category' },
   },
   {
@@ -210,6 +448,23 @@ const cards = computed(() => [
   },
 ])
 
+type Card = (typeof cards.value)[number]
+function cardBlock(card: Card): BlockState {
+  return card.key === 'pending' ? todosBlock : articlesBlock
+}
+function cardInitialLoading(card: Card): boolean {
+  const block = cardBlock(card)
+  return block.loading && !block.loaded && !block.forbidden
+}
+/** 加载中显示局部骨架，失败且无旧数据时显示「—」，不把错误显示成 0 */
+function cardValue(card: Card): number | null {
+  const block = cardBlock(card)
+  if (block.loading && !block.loaded) return null
+  if ((block.error || block.forbidden) && !block.loaded) return null
+  if (!block.loaded) return null
+  return card.value
+}
+
 const quickLinks = [
   {
     label: '分类浏览',
@@ -219,7 +474,7 @@ const quickLinks = [
   },
   {
     label: '关键词检索',
-    desc: '输入关键词按相关度排序',
+    desc: '输入关键词检索公告',
     to: { name: 'search' },
     icon: markRaw(Search),
   },
@@ -241,9 +496,8 @@ function openArticle(id: string): void {
   router.push({ name: 'article', params: { id } })
 }
 </script>
-
 <template>
-  <section class="home">
+  <section class="home" :data-state="homeState">
     <header class="home__head">
       <div>
         <h1 class="home__title">首页</h1>
@@ -254,19 +508,39 @@ function openArticle(id: string): void {
           </template>
         </p>
       </div>
+      <el-button class="home__refresh-btn" :aria-busy="anyRefreshing" @click="refreshAll">
+        {{ anyRefreshing ? '刷新中…' : '刷新数据' }}
+      </el-button>
     </header>
 
     <el-alert v-if="error" :title="error" type="error" show-icon :closable="false" />
+    <el-alert
+      v-if="forbiddenParts.length"
+      :title="
+        forbiddenStatus === 401 ? '登录状态已失效，请重新登录' : '当前账号无权访问部分首页数据'
+      "
+      :description="`${forbiddenParts.join('、')}：${forbiddenHint(forbiddenStatus)}`"
+      type="error"
+      show-icon
+      :closable="false"
+    />
+    <el-button v-if="forbiddenStatus === 401" type="primary" @click="goLogin">重新登录</el-button>
 
-    <!-- 数据概览卡片（规范模块二（2）） -->
-    <ul class="cards">
+    <!-- 数据概览卡片（规范模块二（2））：公告块与待办块各自独立加载/失败/占位 -->
+    <ul class="cards" :data-state="articlesState">
       <li v-for="card in cards" :key="card.key" class="cards__item">
         <RouterLink :to="card.to" class="cards__link">
           <el-card shadow="hover" class="cards__card">
             <span class="cards__label">{{ card.label }}</span>
             <span class="cards__value">
-              <template v-if="cardValue(card) === null">
-                <span class="cards__placeholder" aria-label="加载中">—</span>
+              <SkeletonList
+                v-if="cardInitialLoading(card)"
+                :rows="1"
+                class="cards__skeleton"
+                :with-badge="false"
+              />
+              <template v-else-if="cardValue(card) === null">
+                <span class="cards__placeholder" aria-label="加载失败">—</span>
               </template>
               <template v-else>
                 <el-statistic :value="cardValue(card) ?? 0" />
@@ -278,11 +552,55 @@ function openArticle(id: string): void {
         </RouterLink>
       </li>
     </ul>
+    <div
+      v-if="articlesBlock.error && !articlesBlock.loaded && !articlesBlock.forbidden"
+      class="block-error"
+      role="alert"
+    >
+      <p class="block-error__text">公告列表加载失败：{{ articlesBlock.error }}</p>
+      <el-button type="primary" size="small" @click="loadArticles(true)">重试公告</el-button>
+    </div>
+    <div v-if="articlesBlock.stale && !articlesBlock.forbidden" class="block-stale-row">
+      <p class="block-stale" role="status" aria-live="polite">更新失败，显示上次结果</p>
+      <el-button size="small" @click="loadArticles(true)">重试公告</el-button>
+    </div>
 
     <!-- 待办明细：解释第三张统计卡的数字来自哪里 -->
-    <section v-if="todos.length" class="todo">
+    <section
+      v-if="
+        (todosBlock.loading && !todosBlock.loaded) ||
+        (todosBlock.error && !todosBlock.loaded) ||
+        todos.length ||
+        todosBlock.stale
+      "
+      class="todo"
+      :data-state="todosState"
+    >
       <h2 class="todo__title">近期申报截止</h2>
-      <el-card shadow="never">
+      <p
+        v-if="todosBlock.loading && !todosBlock.loaded"
+        class="todo__loading"
+        role="status"
+        aria-live="polite"
+      >
+        正在加载待办申报…
+      </p>
+      <div v-if="todosBlock.stale && !todosBlock.forbidden" class="block-stale-row">
+        <p class="block-stale" role="status" aria-live="polite">更新失败，显示上次结果</p>
+        <el-button size="small" @click="loadTodos(true)">重试待办</el-button>
+      </div>
+      <SkeletonList v-if="todosBlock.loading && !todosBlock.loaded" :rows="2" />
+      <EmptyState
+        v-else-if="todosBlock.error && !todosBlock.loaded"
+        variant="error"
+        :title="todosBlock.forbidden ? '无权限查看待办' : '待办申报加载失败'"
+        :description="todosBlock.forbidden ? forbiddenHint(todosBlock.forbidden) : todosBlock.error"
+      >
+        <template v-if="!todosBlock.forbidden" #action>
+          <el-button type="primary" @click="loadTodos(true)">重试</el-button>
+        </template>
+      </EmptyState>
+      <el-card v-else-if="todos.length" shadow="never">
         <ul class="todo__list">
           <li v-for="item in todos" :key="item.article_id" class="todo__item">
             <RouterLink
@@ -320,7 +638,7 @@ function openArticle(id: string): void {
     </ul>
 
     <!-- Top10 推荐（规范模块二（4）） -->
-    <section class="rec">
+    <section class="rec" :data-state="recommendationsState">
       <header class="rec__head">
         <h2 class="rec__title">个性化推荐 · Top10</h2>
         <p class="rec__hint">
@@ -329,14 +647,38 @@ function openArticle(id: string): void {
         </p>
       </header>
 
-      <SkeletonList v-if="loading" :rows="5" />
+      <div
+        v-if="recommendationsBlock.stale && !recommendationsBlock.forbidden"
+        class="block-stale-row"
+      >
+        <p class="block-stale" role="status" aria-live="polite">更新失败，显示上次结果</p>
+        <el-button size="small" @click="loadRecommendations(true)">重试推荐</el-button>
+      </div>
+      <p
+        v-if="recommendationsBlock.refreshing"
+        class="block-refreshing"
+        role="status"
+        aria-live="polite"
+      >
+        正在刷新推荐…
+      </p>
+
+      <SkeletonList v-if="recommendationsBlock.loading && !recommendationsBlock.loaded" :rows="5" />
 
       <EmptyState
-        v-else-if="failedParts.includes('推荐')"
+        v-else-if="recommendationsBlock.error && !recommendationsBlock.loaded"
         variant="error"
-        title="推荐内容加载失败"
-        description="稍后将自动重试；也可以手动刷新页面。"
-      />
+        :title="recommendationsBlock.forbidden ? '无权限查看推荐' : '推荐内容加载失败'"
+        :description="
+          recommendationsBlock.forbidden
+            ? forbiddenHint(recommendationsBlock.forbidden)
+            : `${recommendationsBlock.error}，请稍后重试。`
+        "
+      >
+        <template v-if="!recommendationsBlock.forbidden" #action>
+          <el-button type="primary" @click="loadRecommendations(true)">重试推荐</el-button>
+        </template>
+      </EmptyState>
 
       <ul v-else-if="recommendations.length" class="rec__list">
         <li v-for="item in recommendations" :key="item.article_id" class="rec__item">
@@ -348,7 +690,11 @@ function openArticle(id: string): void {
                 <span class="rec__time">{{
                   formatRelativeTime(displayPublishedAt(item.published_at, item.published_at_utc))
                 }}</span>
-                <ScoreBadge :score="item.relevance_score ?? null" label="相关度" />
+                <ScoreBadge
+                  :score="resolveValueScore(item)"
+                  :band="item.value_band ?? null"
+                  label="价值"
+                />
               </span>
             </el-button>
           </el-card>
@@ -364,14 +710,43 @@ function openArticle(id: string): void {
     </section>
 
     <!-- 分类分布（辅助信息，不是规范要求，但首页没有数据分布会显得空） -->
-    <section v-if="categoryCounts.length" class="dist">
+    <section
+      v-if="
+        (distributionBlock.loading && !distributionBlock.loaded) ||
+        (distributionBlock.error && !distributionBlock.loaded) ||
+        categoryCounts.length ||
+        distributionBlock.stale
+      "
+      class="dist"
+      :data-state="distributionState"
+    >
       <h2 class="dist__title">公告分类分布</h2>
-      <ul class="dist__list">
+      <div v-if="distributionBlock.stale && !distributionBlock.forbidden" class="block-stale-row">
+        <p class="block-stale" role="status" aria-live="polite">更新失败，显示上次结果</p>
+        <el-button size="small" @click="loadDistribution(true)">重试分类分布</el-button>
+      </div>
+      <SkeletonList v-if="distributionBlock.loading && !distributionBlock.loaded" :rows="2" />
+      <EmptyState
+        v-else-if="distributionBlock.error && !distributionBlock.loaded"
+        variant="error"
+        :title="distributionBlock.forbidden ? '无权限查看分类分布' : '分类分布加载失败'"
+        :description="
+          distributionBlock.forbidden
+            ? forbiddenHint(distributionBlock.forbidden)
+            : distributionBlock.error
+        "
+      >
+        <template v-if="!distributionBlock.forbidden" #action>
+          <el-button type="primary" @click="loadDistribution(true)">重试分类分布</el-button>
+        </template>
+      </EmptyState>
+      <ul v-else-if="categoryCounts.length" class="dist__list">
         <li v-for="item in categoryCounts" :key="item.id" class="dist__item">
           <RouterLink :to="{ name: 'search', query: { category: item.id } }" class="dist__link">
             <span class="dist__name">{{ item.name }}</span>
             <el-progress
               class="dist__bar"
+              :aria-label="`${item.name}公告占比`"
               :percentage="
                 totalArticles ? Math.min(100, Math.round((item.count / totalArticles) * 100)) : 0
               "
@@ -776,6 +1151,78 @@ function openArticle(id: string): void {
   color: var(--color-text-muted);
   font-size: var(--font-size-xs);
   text-align: right;
+}
+
+.home__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.home__refresh-btn {
+  flex-shrink: 0;
+}
+
+.block-stale-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.block-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-error);
+  border-radius: var(--radius-card);
+  background: var(--color-error-bg);
+  color: var(--color-error);
+  font-size: var(--font-size-sm);
+}
+
+.block-error__text {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+
+.block-stale {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-base);
+  background: var(--color-warning-bg);
+  color: var(--color-warning);
+  font-size: var(--font-size-sm);
+}
+
+.block-refreshing {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.cards__skeleton {
+  gap: 0;
+  margin: 0;
+}
+
+.cards__skeleton :deep(.skeleton__item) {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.todo__loading {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
 }
 
 @media (max-width: 768px) {

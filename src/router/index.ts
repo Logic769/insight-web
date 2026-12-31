@@ -63,6 +63,12 @@ const routes: RouteRecordRaw[] = [
     meta: { title: '管理控制台', roles: ['admin'] },
   },
   {
+    path: '/jobs',
+    name: 'jobs',
+    component: () => import('@/views/JobsView.vue'),
+    meta: { title: '作业状态', roles: ['admin'] },
+  },
+  {
     path: '/403',
     name: 'forbidden',
     component: () => import('@/views/ForbiddenView.vue'),

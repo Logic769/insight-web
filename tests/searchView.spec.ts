@@ -18,6 +18,9 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter, type Router } from 'vue-router'
 import type { SearchItem, SearchPayload } from '@/api/search'
 import ArticleCard from '@/components/ArticleCard.vue'
+import AppPager from '@/components/AppPager.vue'
+import { HttpError } from '@/api/http'
+import { STORAGE_KEYS, searchHistoryKey } from '@/utils/storageKeys'
 
 vi.mock('@/api/search', () => ({ searchArticles: vi.fn() }))
 vi.mock('@/api/articles', () => ({ listArticles: vi.fn() }))
@@ -85,6 +88,7 @@ function makePayload(items: SearchItem[], extra: Partial<SearchPayload> = {}): S
     matched_tags: ['project_application'],
     terms: ['申报'],
     total: items.length,
+    total_scope: 'exact',
     groups: [{ category: 'project_application', count: items.length, items }],
     sort: 'relevance',
     ...extra,
@@ -175,7 +179,24 @@ describe('时间范围：自定义（B3 回归）', () => {
 })
 
 describe('卡片评分口径', () => {
-  it('卡片使用文章级 relevance_score，查询相关度只用于排序', async () => {
+  it('卡片优先使用 value_score 与 value_band，查询相关度只用于排序', async () => {
+    const item = makeItem('a1', 0.95)
+    item.relevance_score = 0.7
+    item.value_score = 0.86
+    item.value_band = 'high'
+    vi.mocked(searchArticles).mockResolvedValue(makePayload([item]))
+
+    const { wrapper } = await mountAt('/search?q=申报')
+
+    const card = wrapper.findComponent(ArticleCard)
+    expect(card.props('score')).toBe(0.86)
+    expect(card.props('valueBand')).toBe('high')
+    expect(card.props('summary')).toBe('含申报截止时间与资助额度，信息具体可行动。')
+    expect(card.text()).toContain('价值')
+    expect(card.text()).not.toContain('相关度')
+  })
+
+  it('value_score 缺失时回退 relevance_score', async () => {
     const item = makeItem('a1', 0.95)
     item.relevance_score = 0.72
     vi.mocked(searchArticles).mockResolvedValue(makePayload([item]))
@@ -198,20 +219,22 @@ describe('页码与筛选状态从 URL 还原', () => {
     expect(router.currentRoute.value.query.page).toBe('2')
     const summary = wrapper.find('.pager__summary').text().replace(/\s+/g, ' ')
     expect(summary).toContain('第 2 / 2 页')
-    // 高相关过滤把显示口径的真实下界下推给后端（0.795 起显示即为 80 分）
+    // 仅高价值筛选下推服务端 value_band=high，不再发送 min_relevance
     expect(vi.mocked(searchArticles)).toHaveBeenCalledWith(
       '申报',
-      expect.objectContaining({ minRelevance: 0.795 }),
+      expect.objectContaining({ valueBand: 'high' }),
     )
+    expect(vi.mocked(searchArticles).mock.calls[0]![1]).not.toHaveProperty('minRelevance')
     // 状态行只报过滤后的总数，不能再出现「过滤前/过滤后」两套数字
     const status = wrapper.find('.status').text()
-    expect(status).toContain('共找到 20 条文章相关度 ≥ 80 分的结果')
+    expect(status).toContain('共找到 20 条高价值结果')
+    expect(status).not.toContain('文章相关度')
     expect(status).not.toContain('过滤为')
     // 20 条都 ≥0.8，所以还是 20 条
     expect(wrapper.findAll('.card')).toHaveLength(10)
   })
 
-  it('高相关模式 total 大于实际加载条数时，说明已加载条数与分页口径', async () => {
+  it('高价值模式 total 大于实际加载条数时，说明已加载条数与分页口径', async () => {
     const items = Array.from({ length: 20 }, (_, i) => makeItem('a' + String(i).padStart(2, '0')))
     vi.mocked(searchArticles).mockResolvedValue(makePayload(items, { total: 30 }))
 
@@ -219,9 +242,31 @@ describe('页码与筛选状态从 URL 还原', () => {
 
     const status = wrapper.find('.status').text()
     expect(status).toContain('共找到 30 条结果')
-    expect(status).toContain('当前已加载 20 条文章相关度 ≥ 80 分的结果')
+    expect(status).toContain('当前已加载 20 条高价值结果')
     expect(status).toContain('分页按已加载条数计算')
     expect(wrapper.find('.pager__summary').text()).toContain('第 1 / 2 页')
+  })
+
+  it('前端已加载过滤优先使用服务端 value_band，而不是百分比阈值', async () => {
+    const bandHigh = {
+      ...makeItem('band-high', 0.3),
+      value_score: 0.3,
+      value_band: 'high' as const,
+    }
+    const bandMedium = {
+      ...makeItem('band-medium', 0.95),
+      value_score: 0.95,
+      value_band: 'medium' as const,
+    }
+    vi.mocked(searchArticles).mockResolvedValue(makePayload([bandMedium, bandHigh], { total: 1 }))
+
+    const { wrapper } = await mountAt('/search?q=申报&high=1')
+
+    const cards = wrapper.findAll('.card__title')
+    expect(cards).toHaveLength(1)
+    expect(cards[0]!.text()).toContain('关于申报 band-high 的通知')
+    const status = wrapper.find('.status').text()
+    expect(status).toContain('共找到 1 条高价值结果')
   })
 
   it('页码越界收敛到末页，不显示「没有找到」（S12 回归）', async () => {
@@ -270,7 +315,7 @@ describe('状态行统计口径（N12）', () => {
     const { wrapper } = await mountAt('/search?q=申报')
     const status = wrapper.find('.status').text()
 
-    expect(status).toContain('共找到 1 条结果')
+    expect(status).toContain('共找到至少 1 条结果')
     expect(status).toContain('另有 3 篇无发布时间未计入')
     expect(status).toContain('候选集已打满 2000 条')
   })
@@ -422,5 +467,539 @@ describe('输入法键盘行为', () => {
     await settle()
     expect(vi.mocked(searchArticles)).toHaveBeenCalled()
     expect(vi.mocked(searchArticles).mock.calls[0]![0]).toBe('量子计算')
+  })
+})
+
+describe('检索页：取消在途请求、错误清理与搜索历史隔离', () => {
+  it('切换关键词会中止上一请求并忽略迟到响应；卸载中止在途请求', async () => {
+    let resolveFirst: (value: SearchPayload) => void = () => {}
+    let firstSignal: AbortSignal | undefined
+    vi.mocked(searchArticles)
+      .mockImplementationOnce((_q, options) => {
+        firstSignal = options?.signal
+        return new Promise<SearchPayload>((resolve) => {
+          resolveFirst = resolve
+        })
+      })
+      .mockResolvedValueOnce(makePayload([makeItem('b1')]))
+    const { wrapper } = await mountAt('/search?q=旧词')
+    expect(firstSignal).toBeInstanceOf(AbortSignal)
+    expect(firstSignal?.aborted).toBe(false)
+
+    const input = wrapper.find('#search-input')
+    await input.setValue('新词')
+    await wrapper.find('form.searchbox').trigger('submit')
+    await settle()
+    expect(firstSignal?.aborted).toBe(true)
+    expect(vi.mocked(searchArticles)).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(searchArticles).mock.calls[1]?.[1]).toEqual(
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
+
+    resolveFirst(makePayload([makeItem('old')]))
+    await settle()
+    expect(wrapper.text()).toContain('关于申报 b1 的通知')
+    expect(wrapper.text()).not.toContain('关于申报 old 的通知')
+
+    let resolveThird: (value: SearchPayload) => void = () => {}
+    let thirdSignal: AbortSignal | undefined
+    vi.mocked(searchArticles).mockImplementationOnce((_q, options) => {
+      thirdSignal = options?.signal
+      return new Promise<SearchPayload>((resolve) => {
+        resolveThird = resolve
+      })
+    })
+    await input.setValue('未完成')
+    await wrapper.find('form.searchbox').trigger('submit')
+    await settle()
+    expect(thirdSignal?.aborted).toBe(false)
+    wrapper.unmount()
+    expect(thirdSignal?.aborted).toBe(true)
+    resolveThird(makePayload([]))
+  })
+
+  it('检索失败时清空旧卡片与错误态互斥；取消错误不显示为失败', async () => {
+    vi.mocked(searchArticles).mockResolvedValueOnce(makePayload([makeItem('a1')]))
+    const { wrapper } = await mountAt('/search?q=申报')
+    expect(wrapper.text()).toContain('关于申报 a1 的通知')
+
+    vi.mocked(searchArticles).mockRejectedValueOnce(new Error('检索服务不可用'))
+    const input = wrapper.find('#search-input')
+    await input.setValue('坏词')
+    await wrapper.find('form.searchbox').trigger('submit')
+    await settle()
+    expect(wrapper.text()).toContain('检索服务不可用')
+    expect(wrapper.text()).not.toContain('关于申报 a1 的通知')
+
+    vi.mocked(searchArticles).mockRejectedValueOnce(
+      new HttpError(0, '请求已取消', { machineCode: 'canceled' }),
+    )
+    await input.setValue('取消词')
+    await wrapper.find('form.searchbox').trigger('submit')
+    await settle()
+    expect(wrapper.text()).not.toContain('请求已取消')
+    expect(wrapper.text()).not.toContain('检索服务不可用')
+  })
+
+  it('词表/来源/行业加载失败不阻塞检索页渲染', async () => {
+    vi.mocked(listTags).mockRejectedValue(new Error('tags down'))
+    vi.mocked(listSources).mockRejectedValue(new Error('sources down'))
+    vi.mocked(listIndustries).mockRejectedValue(new Error('industries down'))
+    const { wrapper } = await mountAt('/search')
+    expect(wrapper.text()).toContain('信息检索')
+    expect(wrapper.find('.searchbox').exists()).toBe(true)
+  })
+
+  it('搜索历史按用户命名空间读写：A 的词在 B 登录后不可见，清空只清当前用户', async () => {
+    localStorage.setItem(
+      STORAGE_KEYS.AUTH_USER,
+      JSON.stringify({ id: 1, username: 'alice', role: 'user' }),
+    )
+    vi.mocked(searchArticles).mockResolvedValue(makePayload([makeItem('a1')]))
+    const first = await mountAt('/search?q=甲方专属关键词')
+    expect(JSON.parse(localStorage.getItem(searchHistoryKey(1)) ?? '[]')).toEqual([
+      '甲方专属关键词',
+    ])
+    expect(first.wrapper.find('.history').exists()).toBe(true)
+    first.wrapper.unmount()
+
+    localStorage.setItem(
+      STORAGE_KEYS.AUTH_USER,
+      JSON.stringify({ id: 2, username: 'bob', role: 'user' }),
+    )
+    const second = await mountAt('/search')
+    // B 没有历史：不显示 A 的搜索词
+    expect(second.wrapper.find('.history').exists()).toBe(false)
+    expect(second.wrapper.text()).not.toContain('甲方专属关键词')
+    const input = second.wrapper.find('#search-input')
+    await input.setValue('补贴')
+    await second.wrapper.find('form.searchbox').trigger('submit')
+    await settle()
+    expect(JSON.parse(localStorage.getItem(searchHistoryKey(2)) ?? '[]')).toEqual(['补贴'])
+    expect(JSON.parse(localStorage.getItem(searchHistoryKey(1)) ?? '[]')).toEqual([
+      '甲方专属关键词',
+    ])
+    // 清空历史只清 B 的命名空间
+    const clearButton = second.wrapper
+      .findAll('button')
+      .find((node) => node.text().includes('清空历史'))
+    expect(clearButton).toBeTruthy()
+    await clearButton!.trigger('click')
+    expect(JSON.parse(localStorage.getItem(searchHistoryKey(2)) ?? '[]')).toEqual([])
+    expect(JSON.parse(localStorage.getItem(searchHistoryKey(1)) ?? '[]')).toEqual([
+      '甲方专属关键词',
+    ])
+  })
+
+  it('浏览模式切换筛选时中止上一笔列表请求，卸载也会取消', async () => {
+    let resolveFirst: (value: {
+      items: []
+      total: number
+      limit: number
+      offset: number
+      sort: 'published_desc'
+      undatedExcluded: number
+    }) => void = () => {}
+    let firstSignal: AbortSignal | undefined
+    vi.mocked(listArticles)
+      .mockImplementationOnce((options) => {
+        firstSignal = options?.signal
+        return new Promise((resolve) => {
+          resolveFirst = resolve
+        })
+      })
+      .mockResolvedValue({
+        items: [],
+        total: 0,
+        limit: 10,
+        offset: 0,
+        sort: 'published_desc',
+        undatedExcluded: 0,
+      })
+    const { wrapper, router } = await mountAt('/search?category=industry_policy')
+    expect(firstSignal).toBeInstanceOf(AbortSignal)
+    await router.push('/search?category=other')
+    await settle()
+    expect(firstSignal?.aborted).toBe(true)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(2)
+    resolveFirst({
+      items: [],
+      total: 0,
+      limit: 10,
+      offset: 0,
+      sort: 'published_desc',
+      undatedExcluded: 0,
+    })
+    await settle()
+
+    let resolveThird: (value: {
+      items: []
+      total: number
+      limit: number
+      offset: number
+      sort: 'published_desc'
+      undatedExcluded: number
+    }) => void = () => {}
+    let thirdSignal: AbortSignal | undefined
+    vi.mocked(listArticles).mockImplementationOnce((options) => {
+      thirdSignal = options?.signal
+      return new Promise((resolve) => {
+        resolveThird = resolve
+      })
+    })
+    await router.push('/search?category=funding_subsidy')
+    await settle()
+    expect(thirdSignal?.aborted).toBe(false)
+    wrapper.unmount()
+    expect(thirdSignal?.aborted).toBe(true)
+    resolveThird({
+      items: [],
+      total: 0,
+      limit: 10,
+      offset: 0,
+      sort: 'published_desc',
+      undatedExcluded: 0,
+    })
+  })
+})
+
+function lastSearchOptions(): Record<string, unknown> | undefined {
+  const calls = vi.mocked(searchArticles).mock.calls
+  return calls[calls.length - 1]?.[1] as Record<string, unknown> | undefined
+}
+
+describe('检索页交互：高级筛选与分页', () => {
+  it('分类/来源/行业/自定义时间/排序/高价值/重置筛选都落到请求参数并支持取消', async () => {
+    vi.mocked(listSources).mockResolvedValue([
+      {
+        source: 'ctp_kjb',
+        source_filter: 'ctp_kjb',
+        count: 7,
+        avg_confidence: null,
+        latest_published_at: null,
+      },
+    ])
+    vi.mocked(listIndustries).mockResolvedValue([
+      {
+        id: 'next_gen_it',
+        name: '新一代信息技术',
+        description: '',
+        keywords: [],
+        article_count: 5,
+      },
+    ])
+    vi.mocked(searchArticles).mockResolvedValue(
+      makePayload(Array.from({ length: 15 }, (_, index) => makeItem('r' + index))),
+    )
+    const { wrapper } = await mountAt('/search?q=申报')
+    const toggle = wrapper.find('.adv__toggle')
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    const findButton = (scope: string, label: string) =>
+      wrapper.findAll(scope + ' button').find((node) => node.text().includes(label))
+
+    // 分类：选中 -> 再点取消 -> 多选后清除分类
+    await findButton('.filters', '项目申报')!.trigger('click')
+    await settle()
+    expect(lastSearchOptions()?.categories).toEqual(['project_application'])
+    await findButton('.filters', '项目申报')!.trigger('click')
+    await settle()
+    expect(lastSearchOptions()?.categories).toEqual([])
+
+    await findButton('.filters', '行业政策')!.trigger('click')
+    await settle()
+    await findButton('.filters', '项目申报')!.trigger('click')
+    await settle()
+    expect(lastSearchOptions()?.categories).toEqual(['industry_policy', 'project_application'])
+    await wrapper
+      .findAll('button')
+      .find((node) => node.text().includes('清除分类'))!
+      .trigger('click')
+    await settle()
+    expect(lastSearchOptions()?.categories).toEqual([])
+
+    // 发布单位：按 source_filter 选中与取消
+    const sourceButton = wrapper
+      .findAll('.adv-panel button')
+      .find((node) => node.text().includes('长春高新区'))
+    expect(sourceButton).toBeTruthy()
+    await sourceButton!.trigger('click')
+    await settle()
+    expect(lastSearchOptions()?.sources).toEqual(['ctp_kjb'])
+    await sourceButton!.trigger('click')
+    await settle()
+    expect(lastSearchOptions()?.sources).toEqual([])
+
+    // 行业：单选、再次点击取消，摘要显示中文名
+    const industryButton = wrapper
+      .findAll('.adv-panel button')
+      .find((node) => node.text().includes('新一代信息技术'))
+    expect(industryButton).toBeTruthy()
+    await industryButton!.trigger('click')
+    await settle()
+    expect(lastSearchOptions()?.industries).toEqual(['next_gen_it'])
+    expect(wrapper.find('.adv__summary').text()).toContain('行业 新一代信息技术')
+    await industryButton!.trigger('click')
+    await settle()
+    expect(lastSearchOptions()?.industries).toEqual([])
+
+    // 时间：自定义日期（再次点自定义空区间不发请求）与快捷近 7 天
+    await findButton('.adv-panel', '自定义')!.trigger('click')
+    await settle()
+    const callsBeforeRepeat = vi.mocked(searchArticles).mock.calls.length
+    await findButton('.adv-panel', '自定义')!.trigger('click')
+    await settle()
+    expect(vi.mocked(searchArticles).mock.calls.length).toBe(callsBeforeRepeat)
+    const pickers = wrapper.findAllComponents({ name: 'ElDatePicker' })
+    expect(pickers).toHaveLength(2)
+    pickers[0]!.vm.$emit('update:modelValue', '2026-11-01')
+    pickers[0]!.vm.$emit('change', '2026-11-01')
+    pickers[1]!.vm.$emit('update:modelValue', '2026-11-15')
+    pickers[1]!.vm.$emit('change', '2026-11-15')
+    await settle()
+    expect(lastSearchOptions()?.publishedFrom).toBe('2026-11-01')
+    expect(lastSearchOptions()?.publishedTo).toBe('2026-11-15')
+    expect(wrapper.find('.adv__summary').text()).toContain('时间 2026-11-01 至 2026-11-15')
+    await findButton('.adv-panel', '近 7 天')!.trigger('click')
+    await settle()
+    expect(lastSearchOptions()?.publishedFrom).toBeTruthy()
+    expect(lastSearchOptions()?.publishedTo).toBeTruthy()
+
+    // 排序与高价值
+    await findButton('.adv-panel', '最新发布')!.trigger('click')
+    await settle()
+    expect(lastSearchOptions()?.sort).toBe('published_desc')
+    const highInput = wrapper.find('.adv-panel .el-checkbox input')
+    await highInput.setValue(true)
+    await settle()
+    expect(lastSearchOptions()?.valueBand).toBe('high')
+    await highInput.setValue(false)
+    await settle()
+    expect(lastSearchOptions()?.valueBand).toBeUndefined()
+
+    // 分页（检索模式本地分页）
+    await findButton('.adv-panel', '最新发布')!.trigger('click')
+    await settle()
+    const pager = wrapper.findComponent(AppPager)
+    pager.vm.$emit('update:page', 2)
+    await settle()
+    expect(wrapper.find('.pager__summary').text()).toContain('第 2 / 2 页')
+    pager.vm.$emit('update:page-size', 20)
+    await settle()
+    expect(wrapper.find('.pager__summary').text()).toContain('第 1 / 1 页')
+
+    // 重置筛选清空全部高级条件（关键词保留）
+    await findButton('.adv-panel', '最新发布')!.trigger('click')
+    await settle()
+    await highInput.setValue(true)
+    await settle()
+    const reset = wrapper.findAll('button').find((node) => node.text().includes('重置筛选'))
+    expect(reset).toBeTruthy()
+    await reset!.trigger('click')
+    await settle()
+    expect(lastSearchOptions()?.categories).toEqual([])
+    expect(lastSearchOptions()?.sources).toEqual([])
+    expect(lastSearchOptions()?.industries).toEqual([])
+    expect(lastSearchOptions()?.valueBand).toBeUndefined()
+    expect(lastSearchOptions()?.sort).toBe('relevance')
+    expect(wrapper.find('.adv__summary').exists()).toBe(false)
+  })
+
+  it('浏览模式：服务端分页/分页大小、多选收敛提示、切回无筛选、摘要只含起/止一端', async () => {
+    vi.mocked(listArticles).mockResolvedValue({
+      items: [
+        {
+          article_id: 'browse-1',
+          source: 'ctp_kjb',
+          url: 'https://example.com/browse-1',
+          title: '浏览模式公告',
+          published_at: '2026-11-01 09:00:00',
+          published_at_utc: '2026-11-01 01:00:00',
+          content_length: 800,
+          category: 'industry_policy',
+          category_confidence: 0.8,
+          category_engine: 'llm',
+          industry: 'next_gen_it',
+          industry_confidence: 0.8,
+          industry_engine: 'llm',
+          tag_engine: 'llm',
+          extract_engine: 'gse',
+          analyzed_at: '2026-11-01 10:00:00',
+          body: null,
+          tags: [],
+        },
+      ],
+      total: 100,
+      limit: 20,
+      offset: 0,
+      sort: 'published_desc',
+      undatedExcluded: 2,
+    })
+    const { wrapper } = await mountAt('/search?category=industry_policy&range=7d&size=20')
+    expect(vi.mocked(listArticles)).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        category: 'industry_policy',
+        limit: 20,
+        offset: 0,
+        sort: 'published_desc',
+      }),
+    )
+    expect(wrapper.find('.status').text()).toContain('另有 2 篇无发布时间未计入')
+    expect(wrapper.find('.adv__summary').text()).toContain('时间')
+
+    const pager = wrapper.findComponent(AppPager)
+    vi.mocked(listArticles).mockClear()
+    pager.vm.$emit('update:page', 2)
+    await settle()
+    expect(vi.mocked(listArticles)).toHaveBeenLastCalledWith(
+      expect.objectContaining({ offset: 20 }),
+    )
+    wrapper.findComponent(AppPager).vm.$emit('update:page-size', 50)
+    await settle()
+    expect(vi.mocked(listArticles)).toHaveBeenLastCalledWith(
+      expect.objectContaining({ limit: 50, offset: 0 }),
+    )
+
+    // 浏览模式多选：收敛为最后点击的一个并显示提示；再点同一个取消分类
+    const projectTab = wrapper
+      .findAll('.filters button')
+      .find((node) => node.text().includes('项目申报'))
+    await projectTab!.trigger('click')
+    await settle()
+    expect(wrapper.find('.cat-hint').text()).toContain('浏览模式一次只看一个大类')
+    expect(lastSearchOptions()).toBeUndefined()
+    expect(vi.mocked(listArticles)).toHaveBeenLastCalledWith(
+      expect.objectContaining({ category: 'project_application' }),
+    )
+    await projectTab!.trigger('click')
+    await settle()
+    expect(wrapper.find('.cat-hint').exists()).toBe(false)
+    expect(wrapper.find('.status').text()).toContain('输入关键词开始检索')
+
+    // 仅起始日期 / 仅结束日期的摘要分支
+    const onlyFrom = await mountAt('/search?q=测试&range=custom&from=2026-11-01')
+    expect(onlyFrom.wrapper.find('.status').text()).toContain('时间 2026-11-01 起')
+    const onlyTo = await mountAt('/search?q=测试&range=custom&to=2026-11-30')
+    expect(onlyTo.wrapper.find('.status').text()).toContain('时间截至 2026-11-30')
+  })
+})
+
+describe('检索页交互：搜索建议、历史/热词、清除与失败重试', () => {
+  it('建议支持键盘上下/Esc/Enter、鼠标 hover 与 mousedown、失焦关闭、建议数量上限与去重', async () => {
+    localStorage.setItem(searchHistoryKey(null), JSON.stringify(['项目申报', '项目历史', 123]))
+    vi.mocked(searchArticles).mockResolvedValue(makePayload([makeItem('a1')]))
+    const { wrapper } = await mountAt('/search')
+    // 坏字段被过滤，只保留字符串历史
+    const input = wrapper.find('#search-input')
+    await input.trigger('focus')
+    await input.setValue('项目')
+    await settle()
+    const suggest = wrapper.find('.suggest')
+    expect(suggest.exists()).toBe(true)
+    expect(suggest.findAll('.suggest__item').length).toBeLessThanOrEqual(8)
+
+    const fire = (key: string) => {
+      const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })
+      input.element.dispatchEvent(event)
+      return event
+    }
+    // 无选中时按 ↑ 落到最后一项；再按 ↑ 向前循环；↓ 向后循环
+    fire('ArrowUp')
+    await settle()
+    expect(wrapper.find('.suggest__item--active').exists()).toBe(true)
+    fire('ArrowUp')
+    await settle()
+    fire('ArrowDown')
+    await settle()
+    // Esc 关闭建议
+    fire('Escape')
+    await settle()
+    expect(wrapper.find('.suggest').exists()).toBe(false)
+
+    // 重新输入后打开建议，Enter 选中高亮项
+    await input.setValue('项目')
+    await settle()
+    fire('ArrowDown')
+    await settle()
+    const enter = fire('Enter')
+    expect(enter.defaultPrevented).toBe(true)
+    await settle()
+    expect(vi.mocked(searchArticles)).toHaveBeenCalled()
+
+    // 鼠标 hover 与点选建议
+    await input.setValue('资金')
+    await settle()
+    const item = wrapper.find('.suggest__item')
+    expect(item.exists()).toBe(true)
+    await item.trigger('mouseenter')
+    await item.trigger('mousedown')
+    await settle()
+    expect(vi.mocked(searchArticles).mock.calls.at(-1)?.[0]).not.toBe('资金')
+
+    // 失焦：relatedTarget 在建议列表内不关闭；在外/为空才关闭
+    await input.setValue('项目')
+    await settle()
+    const suggestionEl = wrapper.find('.suggest__item').element as HTMLElement
+    input.element.dispatchEvent(new FocusEvent('blur', { relatedTarget: suggestionEl }))
+    await settle()
+    expect(wrapper.find('.suggest').exists()).toBe(true)
+    input.element.dispatchEvent(new FocusEvent('blur', { relatedTarget: null }))
+    await settle()
+    expect(wrapper.find('.suggest').exists()).toBe(false)
+  })
+
+  it('点击历史/热词立即检索；清除关键词复位；失败后点击重试恢复', async () => {
+    localStorage.setItem(searchHistoryKey(null), JSON.stringify(['历史词条']))
+    vi.mocked(searchArticles).mockResolvedValue(makePayload([makeItem('a1')]))
+    const { wrapper, router } = await mountAt('/search')
+    const historyButton = wrapper.find('.history button')
+    await historyButton.trigger('click')
+    await settle()
+    expect(vi.mocked(searchArticles).mock.calls.at(-1)?.[0]).toBe('历史词条')
+    expect(router.currentRoute.value.query.q).toBe('历史词条')
+
+    const hotButton = wrapper.find('.hot button')
+    await hotButton.trigger('click')
+    await settle()
+    expect(vi.mocked(searchArticles).mock.calls.at(-1)?.[0]).toBe('项目申报')
+
+    // 清除关键词：请求被作废、URL q 被移除、回到初始空态
+    const clearButton = wrapper
+      .findAll('.searchbox button')
+      .find((node) => node.text().trim() === '清除')
+    expect(clearButton).toBeTruthy()
+    await clearButton!.trigger('click')
+    await settle()
+    expect(router.currentRoute.value.query.q).toBeUndefined()
+    expect(wrapper.text()).toContain('输入关键词开始检索')
+
+    // 失败后展示错误卡片与重试按钮，点击重试恢复
+    vi.mocked(searchArticles).mockRejectedValueOnce(new Error('检索后端不可用'))
+    const input = wrapper.find('#search-input')
+    await input.setValue('重试词')
+    await wrapper.find('form.searchbox').trigger('submit')
+    await settle()
+    expect(wrapper.text()).toContain('检索后端不可用')
+    const retry = wrapper.findAll('button').find((node) => node.text().includes('重试'))
+    expect(retry).toBeTruthy()
+    await retry!.trigger('click')
+    await settle()
+    expect(wrapper.text()).not.toContain('检索后端不可用')
+    expect(wrapper.text()).toContain('关于申报 a1 的通知')
+  })
+
+  it('损坏的历史 JSON 不崩溃；浏览模式空结果与重置提示可操作', async () => {
+    localStorage.setItem(searchHistoryKey(null), JSON.stringify({ bad: true }))
+    vi.mocked(listArticles).mockResolvedValue({
+      items: [],
+      total: 0,
+      limit: 10,
+      offset: 0,
+      sort: 'published_desc',
+      undatedExcluded: 0,
+    })
+    const { wrapper } = await mountAt('/search?category=industry_policy')
+    expect(wrapper.find('.history').exists()).toBe(false)
+    expect(wrapper.text()).toContain('没有找到相关公告')
   })
 })

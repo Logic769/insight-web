@@ -35,12 +35,37 @@ function handleUnauthorized(event: Event): void {
 onMounted(() => {
   window.addEventListener('insight:unauthorized', handleUnauthorized)
   if (auth.isLoggedIn) void auth.refreshProfile()
+  // Element Plus pagination renders its page-size select without an accessible name.
+  // Label every such combobox as soon as it appears so screen readers announce its purpose.
+  labelPaginationSelects()
+  paginationObserver = createPaginationObserver()
+  paginationObserver.observe(document.body, { childList: true, subtree: true })
 })
 
 onBeforeUnmount(() => {
   stopPending()
   window.removeEventListener('insight:unauthorized', handleUnauthorized)
+  paginationObserver?.disconnect()
+  paginationObserver = null
 })
+
+function createPaginationObserver() {
+  return new window.MutationObserver(labelPaginationSelects)
+}
+
+let paginationObserver: ReturnType<typeof createPaginationObserver> | null = null
+
+function labelPaginationSelects(): void {
+  document
+    .querySelectorAll<HTMLInputElement>('.el-pagination .el-select__input:not([aria-label])')
+    .forEach((input) => input.setAttribute('aria-label', '每页条数'))
+  // ElInput does not forward role to its inner input; the search field exposes
+  // aria-expanded/aria-controls for its suggestion listbox, so it must be a combobox.
+  const searchInput = document.getElementById('search-input')
+  if (searchInput && searchInput.getAttribute('role') !== 'combobox') {
+    searchInput.setAttribute('role', 'combobox')
+  }
+}
 </script>
 
 <template>

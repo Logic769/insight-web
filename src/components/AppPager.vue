@@ -5,6 +5,7 @@
 -->
 <script setup lang="ts">
 import { computed } from 'vue'
+import { formatTotalLabel } from '@/utils/pagination'
 
 const props = withDefaults(
   defineProps<{
@@ -16,11 +17,17 @@ const props = withDefaults(
     pageSizeOptions?: readonly number[]
     /** 总条数，用于右侧“共 N 条” */
     total?: number
+    /** WP9 分页口径：lower_bound 时不渲染“共 N 条”而显示“至少 N 条” */
+    totalScope?: 'exact' | 'lower_bound'
+    /** 下界且服务端还有更多时，至少允许再翻一页 */
+    hasMore?: boolean
   }>(),
   {
     pageSize: undefined,
     pageSizeOptions: () => [10, 20, 50],
     total: undefined,
+    totalScope: undefined,
+    hasMore: false,
   },
 )
 
@@ -29,18 +36,35 @@ const emit = defineEmits<{
   (e: 'update:pageSize', value: number): void
 }>()
 
+const effectiveTotalPages = computed(() => {
+  const base = Math.max(1, props.totalPages)
+  return base + (props.hasMore && props.totalScope !== 'exact' ? 1 : 0)
+})
 const fallbackTotal = computed(() => {
   if (props.total !== undefined) return props.total
-  if (props.totalPages <= 0) return 0
-  return props.totalPages * (props.pageSize ?? 10)
+  if (effectiveTotalPages.value <= 0) return 0
+  return effectiveTotalPages.value * (props.pageSize ?? 10)
+})
+const paginationTotal = computed(() => {
+  if (props.totalScope === 'exact') return fallbackTotal.value
+  // 下界/缺失口径时 Element Plus 页数按“至少可浏览页数”渲染，具体条数由自定义文案说明
+  return effectiveTotalPages.value * (props.pageSize ?? 10)
 })
 const layout = computed(() =>
-  props.pageSize ? 'total, sizes, prev, pager, next' : 'total, prev, pager, next',
+  props.totalScope !== 'exact'
+    ? props.pageSize
+      ? 'sizes, prev, pager, next'
+      : 'prev, pager, next'
+    : props.pageSize
+      ? 'total, sizes, prev, pager, next'
+      : 'total, prev, pager, next',
 )
 const sizes = computed(() => [...props.pageSizeOptions])
 
 function changePage(value: number): void {
-  if (value >= 1 && value <= props.totalPages && value !== props.page) emit('update:page', value)
+  if (value >= 1 && value <= effectiveTotalPages.value && value !== props.page) {
+    emit('update:page', value)
+  }
 }
 
 function changeSize(value: number): void {
@@ -48,21 +72,26 @@ function changeSize(value: number): void {
   emit('update:pageSize', value)
   // 切换每页条数后原页码可能越界：调用方若未把 page 复位，这里补一次回第 1 页
   if (props.page > 1 && props.total !== undefined) {
-    const nextPages = Math.max(1, Math.ceil(props.total / value))
+    const nextPages =
+      Math.max(1, Math.ceil(props.total / value)) +
+      (props.hasMore && props.totalScope !== 'exact' ? 1 : 0)
     if (props.page > nextPages) emit('update:page', 1)
   }
 }
 </script>
 
 <template>
-  <nav v-if="totalPages > 1 || pageSize" class="pager" aria-label="分页">
-    <span class="pager__summary">第 {{ page }} / {{ totalPages }} 页</span>
+  <nav v-if="effectiveTotalPages > 1 || pageSize" class="pager" aria-label="分页">
+    <span v-if="totalScope !== 'exact' && total !== undefined" class="pager__lower-bound">
+      {{ formatTotalLabel(total, totalScope) }}
+    </span>
+    <span class="pager__summary">第 {{ page }} / {{ effectiveTotalPages }} 页</span>
     <el-pagination
       background
       :current-page="page"
       :page-size="pageSize ?? 10"
       :page-sizes="sizes"
-      :total="fallbackTotal"
+      :total="paginationTotal"
       :layout="layout"
       :pager-count="5"
       @current-change="changePage"
@@ -90,6 +119,11 @@ function changeSize(value: number): void {
 
 .pager :deep(.el-pagination__total) {
   margin-right: auto;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+}
+
+.pager__lower-bound {
   color: var(--color-text-muted);
   font-size: var(--font-size-xs);
 }

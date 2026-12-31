@@ -1,4 +1,5 @@
 import { http } from './http'
+import type { ScoreVersion, ValueBand } from '../utils/relevance'
 
 /** 单条检索结果的相关度明细（后端算好，前端只展示） */
 export interface SearchRelevance {
@@ -8,6 +9,8 @@ export interface SearchRelevance {
   body_hits: number
   matched_tags: string[]
   matched_terms: string[]
+  /** 纯语义/混合检索的文章级语义相似度；关键词/补集项为 null */
+  semantic_score?: number | null
 }
 
 /** 一条命中的标签（/v1/search 的形状：一定带 evidence 与 engine） */
@@ -48,14 +51,24 @@ export interface SearchItem {
   tags: SearchTag[]
   /** 查询相关度明细（关键词命中打分），用于排序与命中提示 */
   relevance: SearchRelevance
-  /** 文章级语义相关度（0-1），卡片评分与「仅看高相关度」使用该字段 */
+  /** 文章级语义相关度（0-1）；legacy 回退字段，优先使用 value_score/value_band */
   relevance_score?: number | null
-  /** 语义相关度打分引擎 */
+  /** 价值/语义打分引擎 */
   relevance_engine?: string | null
-  /** 语义相关度理由/AI 摘要 */
+  /** 价值理由/AI 摘要 */
   relevance_reason?: string | null
+  /** 文章价值分（0-1，value-v2）；legacy 模式为 null，需回退 relevance_score */
+  value_score?: number | null
+  /** 服务端计算的价值档位；缺失时前端按显示分回退分档 */
+  value_band?: ValueBand | null
+  /** 分类贴合度（0-1，默认不向用户展示） */
+  category_fit?: number | null
+  /** 打分版本：value-v2 / legacy-v1 */
+  score_version?: ScoreVersion | null
   /** include_body=true 时才有 */
   body?: string
+  /** WP9 v2 结果来源：semantic / keyword / keyword_complement（旧服务缺失） */
+  retrieval?: 'semantic' | 'keyword' | 'keyword_complement' | string
 }
 
 export interface SearchGroup {
@@ -84,6 +97,45 @@ export interface SearchPayload {
    */
   truncated?: boolean
   sort?: SearchSort
+  /** 每类封顶后实际返回的条目总数（后端字段 count，与 total 不同） */
+  count?: number
+  /** 实际检索模式：keyword（含语义不可用回退）/ semantic / hybrid */
+  mode?: 'keyword' | 'semantic' | 'hybrid' | string
+  /** WP9 v2：语义状态 ok / fallback / not_requested；旧服务缺失 */
+  semantic_status?: 'ok' | 'fallback' | 'not_requested' | string
+  /** WP9 v2：回退原因安全枚举（不展示给用户，仅做映射/埋点） */
+  fallback_reason?: string
+  /** WP9 v2：回退的用户安全提示文案 */
+  fallback_message?: string
+  /** WP9 v2：仅表示语义候选 top-K 截断，与旧 truncated 区分 */
+  semantic_candidates_truncated?: boolean
+  /** WP9 v2：语义索引覆盖情况 */
+  embedding_coverage?: {
+    model?: string
+    total?: number
+    covered?: number
+    missing?: number
+    coverage?: number
+    retryable?: number
+    index_state?: 'ready' | 'updating' | 'empty' | string
+    runtime_available?: boolean
+  } | null
+  /** 语义/混合检索附加信息；keyword 回退时可能带 fallback_reason */
+  semantic?: {
+    fallback_reason?: string
+    fallback_code?: string
+    fallback_message?: string
+    reranked?: boolean
+    candidates_truncated?: boolean
+    keyword_truncated?: boolean
+    keyword_complement_candidates?: number
+    keyword_complement_truncated?: boolean
+    [key: string]: unknown
+  } | null
+  /** total 的统计口径：exact / lower_bound；旧值 candidate 作为 lower_bound 兼容别名 */
+  total_scope?: string
+  /** 是否还有未返回的命中（旧字段兼容） */
+  has_more?: boolean
   /**
    * 带日期过滤时被排除的「两个时间列都判不出日期」的条数（不带过滤时恒为 0）。
    *
@@ -110,12 +162,16 @@ export interface SearchOptions {
   publishedTo?: string
   /** 类内排序，默认 relevance（后端按 0.7 标签 + 0.2 标题 + 0.1 正文算） */
   sort?: SearchSort
-  /** 只要文章级语义相关度不低于该值（0-1）的结果 */
+  /** 服务端价值档位过滤；「仅看高价值」传 high */
+  valueBand?: ValueBand
+  /** @deprecated 旧版 min_relevance 阈值（0-1）；新筛选请使用 valueBand */
   minRelevance?: number
   /** 每个大类返回多少条（后端上限 100） */
   perCategory?: number
   /** 是否返回正文（默认 false，省带宽） */
   includeBody?: boolean
+  /** 页面卸载或切换关键词时中止在途请求 */
+  signal?: AbortSignal
 }
 
 /**
@@ -139,6 +195,7 @@ export async function searchArticles(
   qs.set('per_category', String(options.perCategory ?? 100))
   qs.set('include_body', String(options.includeBody ?? false))
   if (options.sort) qs.set('sort', options.sort)
+  if (options.valueBand) qs.set('value_band', options.valueBand)
   if (options.minRelevance !== undefined) {
     qs.set('min_relevance', String(options.minRelevance))
   }
@@ -154,6 +211,9 @@ export async function searchArticles(
     qs.append('industry', industry)
   }
 
-  const res = await http.get<ApiEnvelope<SearchPayload>>(`/v1/search?${qs.toString()}`)
+  const path = `/v1/search?${qs.toString()}`
+  const res = options.signal
+    ? await http.get<ApiEnvelope<SearchPayload>>(path, { signal: options.signal })
+    : await http.get<ApiEnvelope<SearchPayload>>(path)
   return res.data
 }

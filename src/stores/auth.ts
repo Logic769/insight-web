@@ -4,7 +4,11 @@ import { readJson, readText, removeKey, writeJson, writeText } from '@/utils/sto
 import { clearSearchHistoryStorage, STORAGE_KEYS } from '@/utils/storageKeys'
 import { setAuthToken } from '@/api/http'
 import { HttpError } from '@/api/http'
+import { safeErrorText } from '@/utils/safeMessage'
 import { login as loginApi, logout as logoutApi, me as meApi, type AuthUser } from '@/api/auth'
+import { resetSourceCache } from '@/api/sources'
+import { resetIndustryCache } from '@/api/industries'
+import { resetTagCache } from '@/api/tags'
 
 /**
  * 登录状态管理（真实后端会话 Token）。
@@ -94,6 +98,8 @@ export interface LoginResult {
   reason?: LoginFailureReason
   /** 锁定时剩余秒数，供界面倒计时 */
   remainingSeconds?: number
+  /** 请求关联 ID（失败时供登录页展示请求编号，不含敏感数据） */
+  traceId?: string
 }
 
 export const useAuthStore = defineStore('auth', () => {
@@ -211,6 +217,10 @@ export const useAuthStore = defineStore('auth', () => {
     token.value = ''
     user.value = null
     setAuthToken('')
+    // 词表/来源统计缓存按登录态命名空间隔离：登出/切换用户时立即失效
+    resetSourceCache()
+    resetIndustryCache()
+    resetTagCache()
     removeKey(STORAGE_KEYS.AUTH_TOKEN)
     removeKey(STORAGE_KEYS.AUTH_USER)
     // 搜索历史属于用户作用域数据：退出 / 401 会话失效 / 切换账号时必须一并清理
@@ -261,6 +271,7 @@ export const useAuthStore = defineStore('auth', () => {
           message: `连续 ${MAX_LOGIN_ATTEMPTS} 次登录失败，账号已锁定 ${minutes} 分钟`,
           reason: 'locked',
           remainingSeconds: Math.ceil((lockedUntil - clock.value) / 1000),
+          traceId: error.traceId,
         }
       }
 
@@ -274,14 +285,17 @@ export const useAuthStore = defineStore('auth', () => {
           failed: Math.max(0, Math.min(MAX_LOGIN_ATTEMPTS, failed)),
           lockedUntil: 0,
         })
-        return { ok: false, message, reason: 'wrong-password' }
+        return { ok: false, message, reason: 'wrong-password', traceId: error.traceId }
       }
 
       return {
         ok: false,
         message:
-          error instanceof Error ? `网络异常：${error.message}` : '网络异常，请检查网络后重试',
+          error instanceof Error
+            ? `网络异常：${safeErrorText(error, '请检查网络后重试')}`
+            : '网络异常，请检查网络后重试',
         reason: 'network',
+        traceId: error instanceof HttpError ? error.traceId : undefined,
       }
     }
   }

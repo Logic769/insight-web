@@ -50,6 +50,21 @@ describe('auth store', () => {
     expect(loginMock).not.toHaveBeenCalled()
   })
 
+  it('WP5 脱敏：网络异常不直出内部堆栈/密钥特征，但保留可读网络提示', async () => {
+    loginMock.mockRejectedValueOnce(new Error('Traceback (most recent call last): token=abc'))
+    const auth = useAuthStore()
+    const first = await auth.login('admin', 'bad')
+    expect(first.ok).toBe(false)
+    expect(first.message).toContain('网络异常')
+    expect(first.message).not.toContain('Traceback')
+    expect(first.message).not.toContain('token=abc')
+
+    loginMock.mockRejectedValueOnce(new Error('at foo (bar.js:1:2)'))
+    const second = await auth.login('admin', 'bad')
+    expect(second.message).toContain('网络异常')
+    expect(second.message).not.toContain('bar.js')
+  })
+
   it('登录成功写入 Token 与用户资料', async () => {
     loginMock.mockResolvedValue({
       token: 'tok-123',

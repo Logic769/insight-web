@@ -26,7 +26,7 @@ import {
   type RecommendationItem,
   type TodoItem,
 } from '@/api/dashboard'
-import { HttpError, isCanceledError } from '@/api/http'
+import { HttpError, isCanceledError, recoveryActionText } from '@/api/http'
 import {
   forbiddenHint,
   forbiddenMessage,
@@ -40,6 +40,8 @@ import SkeletonList from '@/components/SkeletonList.vue'
 import { displayPublishedAt, formatRelativeTime } from '@/utils/format'
 import { isYmd } from '@/utils/dateRange'
 import { isHighValue, resolveValueScore } from '@/utils/relevance'
+import { retryAfterDelayMs, RETRY_AFTER_MAX_MS } from '@/utils/retryAfter'
+import { safeErrorText } from '@/utils/safeMessage'
 
 const router = useRouter()
 
@@ -103,7 +105,10 @@ const inFlight: Record<BlockKey, boolean> = {
 
 /** 每 5 分钟自动刷新（规范模块二（2）） */
 const REFRESH_INTERVAL_MS = 5 * 60 * 1000
-let refreshTimer: ReturnType<typeof setInterval> | null = null
+let refreshTimer: ReturnType<typeof setTimeout> | null = null
+/** 服务端 Retry-After 门槛：到点前不自动轮询，也拒绝人工强刷 */
+let retryNotBefore = 0
+let refreshDisposed = false
 
 function blockState(block: BlockState, hasData = true): PageState {
   if (block.forbidden) return 'forbidden'
@@ -125,8 +130,39 @@ const recommendationsState = computed(() =>
 const todosState = computed(() => blockState(todosBlock, todos.value.length > 0))
 
 function describeBlockError(error: unknown): string {
-  if (error instanceof HttpError) return error.message
-  return error instanceof Error ? error.message : '加载失败'
+  const fallback = error instanceof HttpError ? recoveryActionText(error) : '加载失败，请稍后重试'
+  return safeErrorText(error, fallback)
+}
+
+/** 遇 429/503 Retry-After：按服务端等待时间重排下一次自动刷新（有界，不固定 5 分钟硬轮询） */
+function noteRetryAfter(error: unknown): void {
+  const wait = retryAfterDelayMs(error)
+  if (wait === null) return
+  const until = Date.now() + wait
+  if (until > retryNotBefore) retryNotBefore = until
+  rescheduleRefresh(wait)
+}
+
+function rescheduleRefresh(delayMs?: number): void {
+  if (refreshTimer !== null) {
+    clearTimeout(refreshTimer)
+    refreshTimer = null
+  }
+  if (refreshDisposed) return
+  const serverWait = retryNotBefore - Date.now()
+  const rawDelay = delayMs ?? (serverWait > 0 ? serverWait : REFRESH_INTERVAL_MS)
+  const bounded = Math.max(1000, Math.min(rawDelay, RETRY_AFTER_MAX_MS))
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null
+    if (refreshDisposed) return
+    if (Date.now() < retryNotBefore) {
+      rescheduleRefresh()
+      return
+    }
+    retryNotBefore = 0
+    loadAll()
+    rescheduleRefresh()
+  }, bounded)
 }
 
 function blockedMessage(status: 401 | 403): string {
@@ -197,6 +233,7 @@ async function loadArticles(force = false): Promise<void> {
     finishBlock('articles', seq, controller, '')
   } catch (error) {
     if (seq !== seqs.articles || signal.aborted || isCanceledError(error)) return
+    noteRetryAfter(error)
     const status = forbiddenStatusOf(error)
     finishBlock(
       'articles',
@@ -238,6 +275,7 @@ async function loadDistribution(force = false): Promise<void> {
         ? categoriesResult.reason
         : null
   if (isCanceledError(rejected)) return
+  noteRetryAfter(rejected)
   const status = forbiddenStatusOf(rejected)
   finishBlock(
     'distribution',
@@ -261,6 +299,7 @@ async function loadRecommendations(force = false): Promise<void> {
     finishBlock('recommendations', seq, controller, '')
   } catch (error) {
     if (seq !== seqs.recommendations || signal.aborted || isCanceledError(error)) return
+    noteRetryAfter(error)
     const status = forbiddenStatusOf(error)
     finishBlock(
       'recommendations',
@@ -285,6 +324,7 @@ async function loadTodos(force = false): Promise<void> {
     finishBlock('todos', seq, controller, '')
   } catch (error) {
     if (seq !== seqs.todos || signal.aborted || isCanceledError(error)) return
+    noteRetryAfter(error)
     const status = forbiddenStatusOf(error)
     finishBlock(
       'todos',
@@ -305,17 +345,20 @@ function loadAll(force = false): void {
 }
 
 function refreshAll(): void {
+  // 服务端要求等待期间不人工强刷（按钮仍可见，但不会发出新请求）
+  if (Date.now() < retryNotBefore) return
   loadAll(true)
 }
 
 onMounted(() => {
   loadAll()
-  refreshTimer = setInterval(() => loadAll(), REFRESH_INTERVAL_MS)
+  rescheduleRefresh()
 })
 
 onBeforeUnmount(() => {
+  refreshDisposed = true
   if (refreshTimer !== null) {
-    clearInterval(refreshTimer)
+    clearTimeout(refreshTimer)
     refreshTimer = null
   }
   for (const key of Object.keys(blocks) as BlockKey[]) {

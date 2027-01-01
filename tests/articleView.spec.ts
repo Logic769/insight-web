@@ -424,11 +424,13 @@ describe('ArticleView 相关公告', () => {
     expect(wrapper.find('.related').exists()).toBe(false)
   })
 
-  it('推荐接口失败时静默不渲染，不影响正文', async () => {
+  it('推荐接口失败时展示独立错误与重试，不影响正文', async () => {
     getArticle.mockResolvedValue(detail())
     listArticles.mockRejectedValue(new Error('boom'))
     const wrapper = await mountView()
-    expect(wrapper.find('.related').exists()).toBe(false)
+    expect(wrapper.find('.related').exists()).toBe(true)
+    expect(wrapper.find('.related__error').text()).toContain('同分类公告加载失败')
+    expect(wrapper.find('.related__retry').exists()).toBe(true)
     expect(wrapper.text()).toContain('第一段正文')
   })
 })
@@ -832,5 +834,57 @@ describe('ArticleView：取消请求与清单 404 业务码', () => {
     expect(actionSignal?.aborted).toBe(false)
     wrapper.unmount()
     expect(actionSignal?.aborted).toBe(true)
+  })
+})
+
+describe('WP5 Article 次要区块独立重试与懒加载', () => {
+  it('相关推荐失败保留区块错误与重试按钮，点击仅重发相关推荐', async () => {
+    getArticle.mockResolvedValue(detail())
+    listArticles
+      .mockRejectedValueOnce(new Error('recommend down'))
+      .mockResolvedValueOnce({ items: [listItem('r1')], total: 1, limit: 6, offset: 0, sort: 'published_desc', undatedExcluded: 0 })
+    const wrapper = await mountView()
+    expect(wrapper.find('.related__error').text()).toContain('同分类公告加载失败')
+    await wrapper.find('.related__retry').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.related__error').exists()).toBe(false)
+    expect(wrapper.text()).toContain('同分类公告 r1')
+    expect(getArticle).toHaveBeenCalledTimes(1)
+  })
+
+  it('标签词表失败可单块重试，恢复后显示中文标签名', async () => {
+    getArticle.mockResolvedValue(detail({ tags: [{ tag: 't1', confidence: 0.8, evidence: 'e', engine: 'llm' }] }))
+    listTags
+      .mockRejectedValueOnce(new Error('tags down'))
+      .mockResolvedValueOnce([{ id: 't1', name: '标签一', group: 'g', keywords: [], article_count: 1 }])
+    const wrapper = await mountView()
+    expect(wrapper.find('.tags__retry').exists()).toBe(true)
+    expect(wrapper.text()).toContain('标签词表加载失败')
+    await wrapper.find('.tags__retry').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.tags__retry').exists()).toBe(false)
+    expect(wrapper.text()).toContain('标签一')
+  })
+
+  it('清单读取失败可单块重试且不影响正文', async () => {
+    getArticle.mockResolvedValue(detail())
+    getChecklist
+      .mockRejectedValueOnce(new Error('checklist down'))
+      .mockResolvedValueOnce({ article_id: 'a1', items: [{ text: '准备材料', basis: 'excerpt', verified: true }] })
+    const wrapper = await mountView()
+    expect(wrapper.text()).toContain('第一段正文')
+    expect(wrapper.find('.checklist__retry').exists()).toBe(true)
+    await wrapper.find('.checklist__retry').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('准备材料')
+  })
+
+  it('正文图片补 loading=lazy 与 decoding=async（无尺寸信息不伪造宽高）', async () => {
+    getArticle.mockResolvedValue(detail({ body_html: '<p><img src="/x.png"></p>' }))
+    const wrapper = await mountView()
+    const html = wrapper.find('.body').html()
+    expect(html).toContain('loading="lazy"')
+    expect(html).toContain('decoding="async"')
+    expect(html).not.toContain('width=')
   })
 })

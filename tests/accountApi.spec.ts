@@ -221,7 +221,11 @@ describe('api/admin', () => {
       { retries: 0 },
     )
     post.mockResolvedValueOnce({ data: { user_id: 2, temporary_password: 'Tmp@y' } })
-    await expect(resetAdminPassword(2)).resolves.toBe('Tmp@y')
+    await expect(resetAdminPassword(2)).resolves.toEqual({
+      temporary_password: 'Tmp@y',
+      temporary_password_redacted: false,
+      replayed: false,
+    })
     expect(post).toHaveBeenLastCalledWith('/v1/admin/users/2/reset-password', undefined, {
       retries: 0,
     })

@@ -44,7 +44,9 @@ import {
 import { listArticles, type ArticleListItem } from '@/api/articles'
 import { addFavorite, removeFavorite } from '@/api/account'
 import { listTags, tagName, type TagDef } from '@/api/tags'
-import { isCanceledError } from '@/api/http'
+import { HttpError, isCanceledError, recoveryActionText } from '@/api/http'
+import { safeErrorText } from '@/utils/safeMessage'
+import { enhanceLazyImages } from '@/utils/lazyImages'
 import {
   forbiddenHint,
   forbiddenMessage,
@@ -172,6 +174,7 @@ const { isNarrow } = useNarrowViewport()
 const article = ref<ArticleDetail | null>(null)
 const checklist = ref<ArticleChecklist | null>(null)
 const tagDefs = ref<TagDef[]>([])
+const tagDefsError = ref('')
 const loading = ref(true)
 const error = ref('')
 /** 结构化权限态（401/403 来自 HttpError.status） */
@@ -201,6 +204,7 @@ let checklistRequestId = 0
 let loadController: AbortController | null = null
 let relatedController: AbortController | null = null
 let checklistActionController: AbortController | null = null
+let tagsController: AbortController | null = null
 
 /** AI 要素摘要：仅高价值且理由非空白时展示，空字符串不会被渲染成空卡片 */
 const relevanceSummary = computed(() =>
@@ -210,8 +214,8 @@ const relevanceSummary = computed(() =>
 /** 优先渲染后端清洗过的 body_html；缺失时把纯文本按 Markdown（禁 HTML）转义渲染 */
 const bodyHtml = computed(() => {
   const raw = article.value?.body_html?.trim()
-  if (raw) return raw
-  return md.render(article.value?.body ?? '')
+  if (raw) return enhanceLazyImages(raw)
+  return enhanceLazyImages(md.render(article.value?.body ?? ''))
 })
 
 function disconnectTocObserver(): void {
@@ -372,6 +376,13 @@ function markPartial(message: string): void {
   if (!partialMessage.value) partialMessage.value = message
 }
 
+function clearPartialFor(prefix: string): void {
+  if (partialMessage.value.startsWith(prefix)) {
+    partialMessage.value = ''
+    partial.value = false
+  }
+}
+
 const fields = computed<FieldRow[]>(() => {
   const category = article.value?.category ?? ''
   const extractions = article.value?.extractions ?? {}
@@ -442,7 +453,10 @@ async function toggleFavorite(): Promise<void> {
     if (article.value?.article_id === targetId) favorited.value = next
   } catch (err) {
     if (article.value?.article_id === targetId) {
-      favoriteError.value = err instanceof Error ? err.message : '收藏操作失败'
+      favoriteError.value = safeErrorText(
+        err,
+        err instanceof HttpError ? recoveryActionText(err) : '收藏操作失败',
+      )
     }
   } finally {
     if (article.value?.article_id === targetId) favoriteLoading.value = false
@@ -455,6 +469,7 @@ async function toggleFavorite(): Promise<void> {
  * 不冒充个性化推荐。
  */
 const related = ref<ArticleListItem[]>([])
+const relatedError = ref('')
 
 async function loadRelated(
   id: string,
@@ -464,20 +479,33 @@ async function loadRelated(
 ): Promise<void> {
   if (!category) {
     related.value = []
+    relatedError.value = ''
     return
   }
   try {
     const page = await listArticles({ category, limit: 6, sort: 'published_desc', signal })
     if (requestId !== loadRequestId) return
     related.value = page.items.filter((item) => item.article_id !== id).slice(0, 5)
+    relatedError.value = ''
+    clearPartialFor('同分类公告')
   } catch (err) {
     // 推荐是次要信息，失败就整块不渲染，不打扰正文阅读；页面状态标 partial
     if (isCanceledError(err) || signal.aborted) return
     if (requestId === loadRequestId) {
-      related.value = []
+      relatedError.value = `同分类公告加载失败：${safeErrorText(err, '请稍后重试')}`
       markPartial('同分类公告加载失败，已显示可用正文。')
     }
   }
+}
+
+function retryRelated(): void {
+  const item = article.value
+  if (!item) return
+  relatedError.value = ''
+  relatedController?.abort()
+  const controller = new AbortController()
+  relatedController = controller
+  void loadRelated(item.article_id, item.category, loadRequestId, controller.signal)
 }
 
 /** 申报清单弹窗（规范模块四（7）：弹窗展示 + 支持下载） */
@@ -510,6 +538,7 @@ function onChecklistClosed(): void {
   })
 }
 const checklistError = ref('')
+const checklistFailedAction = ref<'load' | 'generate' | null>(null)
 /** 初始 GET 是否在途：在途时不让生成按钮抢跑，避免旧请求被作废 */
 const checklistFetching = ref(false)
 /** 生成请求序号：只用于作废上一轮生成，不牵动初始 GET */
@@ -552,6 +581,7 @@ async function generateChecklistAction(
   checklistActionController = actionController
   checklistLoading.value = true
   checklistError.value = ''
+  checklistFailedAction.value = null
   try {
     const result = await generateChecklist(targetId, force, { signal: actionController.signal })
     // 生成期间可能已切换文章或开始新一轮生成：旧响应绝不能写到当前页面
@@ -560,18 +590,102 @@ async function generateChecklistAction(
     checklistRequestId += 1
     checklistFetching.value = false
     checklist.value = result
+    checklistError.value = ''
+    checklistFailedAction.value = null
+    clearPartialFor('申报清单')
     checklistTriggerEl.value = triggerEl
     checklistOpen.value = true
   } catch (err) {
     if (requestId === generateRequestId && article.value?.article_id === targetId) {
       if (actionController.signal.aborted || isCanceledError(err)) return
-      checklistError.value = err instanceof Error ? err.message : '申报清单生成失败'
+      checklistError.value = safeErrorText(
+        err,
+        err instanceof HttpError ? recoveryActionText(err) : '申报清单生成失败',
+      )
+      checklistFailedAction.value = 'generate'
+      markPartial('申报清单生成失败，已显示其余内容。')
     }
   } finally {
     if (requestId === generateRequestId && article.value?.article_id === targetId) {
       checklistLoading.value = false
     }
   }
+}
+
+/** 标签词表加载（次要区块，失败可单块重试） */
+async function loadTagDefs(
+  targetId: string,
+  requestId: number,
+  signal: AbortController['signal'],
+): Promise<void> {
+  tagDefsError.value = ''
+  try {
+    const defs = await listTags({ signal })
+    if (requestId !== loadRequestId || article.value?.article_id !== targetId) return
+    tagDefs.value = defs
+    clearPartialFor('标签词表')
+  } catch (err) {
+    if (requestId !== loadRequestId || article.value?.article_id !== targetId) return
+    if (signal.aborted || isCanceledError(err)) return
+    tagDefsError.value = `标签词表加载失败：${safeErrorText(err, '请稍后重试')}`
+    markPartial('标签词表加载失败，已显示可用内容。')
+  }
+}
+
+function retryTagDefs(): void {
+  const item = article.value
+  if (!item) return
+  tagsController?.abort()
+  const controller = new AbortController()
+  tagsController = controller
+  void loadTagDefs(item.article_id, loadRequestId, controller.signal)
+}
+
+/** 清单初始读取（次要区块，失败可单块重试） */
+async function loadChecklist(
+  targetId: string,
+  requestId: number,
+  checklistRequest: number,
+  signal: AbortController['signal'],
+): Promise<void> {
+  checklistFetching.value = true
+  checklistError.value = ''
+  checklistFailedAction.value = null
+  try {
+    const result = await getChecklist(targetId, { signal })
+    if (requestId === loadRequestId && checklistRequest === checklistRequestId) {
+      checklist.value = result
+      clearPartialFor('申报清单')
+    }
+  } catch (err) {
+    if (requestId === loadRequestId && checklistRequest === checklistRequestId) {
+      if (signal.aborted || isCanceledError(err)) return
+      checklistError.value = safeErrorText(
+        err,
+        err instanceof HttpError ? recoveryActionText(err) : '申报清单加载失败',
+      )
+      checklistFailedAction.value = 'load'
+      markPartial('申报清单加载失败，已显示其余内容。')
+    }
+  } finally {
+    if (requestId === loadRequestId && checklistRequest === checklistRequestId) {
+      checklistFetching.value = false
+    }
+  }
+}
+
+function retryChecklist(): void {
+  const item = article.value
+  if (!item) return
+  if (checklistFailedAction.value === 'generate' && isAdmin.value && canGenerateChecklist.value) {
+    void generateChecklistAction(hasChecklist.value)
+    return
+  }
+  checklistError.value = ''
+  checklistFailedAction.value = null
+  const checklistRequest = ++checklistRequestId
+  const signal = loadController?.signal ?? new AbortController().signal
+  void loadChecklist(item.article_id, loadRequestId, checklistRequest, signal)
 }
 
 /** Esc 关闭弹窗由 el-dialog 自带，不再需要手写键盘监听 */
@@ -630,14 +744,22 @@ async function load(id: string): Promise<void> {
   favoriteError.value = ''
   checklistOpen.value = false
   checklistError.value = ''
+  checklistFailedAction.value = null
   checklistLoading.value = false
   checklistFetching.value = false
+  relatedError.value = ''
+  tagDefsError.value = ''
+  tagsController?.abort()
+  const tagsAbort = new AbortController()
+  tagsController = tagsAbort
   clearTocScrollLock()
   if (!keepExisting) {
     article.value = null
     checklist.value = null
     related.value = []
+    relatedError.value = ''
     tagDefs.value = []
+    tagDefsError.value = ''
     favorited.value = false
     toc.value = []
     activeTocId.value = ''
@@ -653,38 +775,10 @@ async function load(id: string): Promise<void> {
     partialMessage.value = ''
     void buildToc()
     // 词表与清单是次要信息：失败只影响对应区块，不把整页打回错误态，但页面标 partial
-    void listTags({ signal: controller.signal })
-      .then((defs) => {
-        if (requestId === loadRequestId) tagDefs.value = defs
-      })
-      .catch((err) => {
-        if (requestId !== loadRequestId) return
-        if (controller.signal.aborted || isCanceledError(err)) return
-        markPartial('标签词表加载失败，已显示可用内容。')
-      })
+    void loadTagDefs(id, requestId, tagsAbort.signal)
     // 不适用清单的文章直接不发请求：既省一次往返，也避免必然的 404 出现在控制台
     if (isChecklistApplicable.value) {
-      checklistFetching.value = true
-      void getChecklist(id, { signal: controller.signal })
-        .then((result) => {
-          // 生成成功会推进 checklistRequestId，迟到的 404/null 不得清空新生成的清单
-          if (requestId === loadRequestId && checklistRequest === checklistRequestId) {
-            checklist.value = result
-          }
-        })
-        .catch((err) => {
-          // 只有明确业务码的「没有清单」才会被 API 层转成 null；其它错误显式提示
-          if (requestId === loadRequestId && checklistRequest === checklistRequestId) {
-            if (controller.signal.aborted || isCanceledError(err)) return
-            checklistError.value = err instanceof Error ? err.message : '申报清单加载失败'
-            markPartial('申报清单加载失败，已显示其余内容。')
-          }
-        })
-        .finally(() => {
-          if (requestId === loadRequestId && checklistRequest === checklistRequestId) {
-            checklistFetching.value = false
-          }
-        })
+      void loadChecklist(id, requestId, checklistRequest, controller.signal)
     }
     void loadRelated(id, detail.category, requestId, relController.signal)
   } catch (err) {
@@ -696,7 +790,10 @@ async function load(id: string): Promise<void> {
       error.value = forbiddenMessage(status, '该公告')
       return
     }
-    const message = err instanceof Error ? err.message : '加载公告详情失败'
+    const message = safeErrorText(
+      err,
+      err instanceof HttpError ? recoveryActionText(err) : '加载公告详情失败',
+    )
     if (keepExisting && article.value) {
       // 保留旧详情并明确标「更新失败，显示上次结果」
       markPartial(`更新失败，显示上次结果：${message}`)
@@ -730,6 +827,8 @@ onBeforeUnmount(() => {
   loadController = null
   relatedController?.abort()
   relatedController = null
+  tagsController?.abort()
+  tagsController = null
   checklistActionController?.abort()
   checklistActionController = null
   loadRequestId += 1
@@ -905,7 +1004,12 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </template>
-        <p v-if="checklistError" class="card__error" role="alert">{{ checklistError }}</p>
+        <p v-if="checklistError" class="card__error" role="alert">
+          {{ checklistError }}
+          <el-button link type="primary" class="checklist__retry" @click="retryChecklist">
+            重试
+          </el-button>
+        </p>
         <p v-if="checklistFetching && !checklistLoading" class="card__note">正在读取清单…</p>
         <template v-else-if="checklist?.items.length">
           <ol class="checklist">
@@ -958,6 +1062,12 @@ onBeforeUnmount(() => {
             <span class="tag__score num">{{ tagPercent(item.confidence) }}%</span>
           </el-tag>
         </div>
+        <p v-if="tagDefsError" class="card__error" role="alert">
+          {{ tagDefsError }}
+          <el-button link type="primary" class="tags__retry" @click="retryTagDefs">
+            重试加载标签词表
+          </el-button>
+        </p>
       </el-card>
 
       <el-card class="card" shadow="never">
@@ -989,9 +1099,15 @@ onBeforeUnmount(() => {
       </el-card>
 
       <!-- 规范模块四（6）：底部相关公告 3-5 条。后端只有大类，所以是同分类近似 -->
-      <section v-if="related.length" class="related">
+      <section v-if="related.length || relatedError" class="related">
         <h2 class="related__title">同分类公告</h2>
         <p class="related__note">本类目下最近发布的其他公告，供横向对比申报条件与截止时间。</p>
+        <p v-if="relatedError" class="card__error related__error" role="alert">
+          {{ relatedError }}
+          <el-button link type="primary" class="related__retry" @click="retryRelated">
+            重试
+          </el-button>
+        </p>
         <div class="related__list">
           <ArticleCard
             v-for="item in related"

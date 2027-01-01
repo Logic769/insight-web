@@ -12,6 +12,7 @@ import { useRoute, useRouter } from 'vue-router'
 import type { FormInstance, FormRules } from 'element-plus'
 import { ArrowLeft, ArrowRight, Lock, Setting, User } from '@element-plus/icons-vue'
 import { useAuthStore, LOCK_DURATION_MS, MAX_LOGIN_ATTEMPTS } from '@/stores/auth'
+import { safeErrorText, safeTraceId } from '@/utils/safeMessage'
 
 const router = useRouter()
 const route = useRoute()
@@ -24,6 +25,7 @@ const formRef = ref<FormInstance>()
 const form = reactive({ username: '', password: '' })
 const submitting = ref(false)
 const formError = ref('')
+const formErrorTrace = ref('')
 /** 请求序号：切换入口后作废在途登录请求的迟到响应 */
 let requestSeq = 0
 
@@ -105,6 +107,7 @@ const rules = computed<FormRules>(() => ({
 async function handleSubmit(): Promise<void> {
   if (submitting.value) return
   formError.value = ''
+  formErrorTrace.value = ''
   if (lockRemaining.value > 0) {
     formError.value = `账号已临时锁定，请 ${lockMinutes.value} 分钟后再试`
     return
@@ -131,7 +134,12 @@ async function handleSubmit(): Promise<void> {
     }
     if (!result.ok) {
       // 锁定提示由上方 warning 倒计时条展示；写进 formError 会在解锁后残留成红色错误
-      if (result.reason !== 'locked') formError.value = result.message
+      if (result.reason !== 'locked') {
+        const message = safeErrorText(result.message, '登录失败，请稍后重试')
+        formError.value = message
+        const trace = safeTraceId(result.traceId)
+        formErrorTrace.value = trace && !message.includes(trace) ? trace : ''
+      }
       return
     }
 
@@ -161,8 +169,13 @@ async function handleSubmit(): Promise<void> {
     await router.replace(redirect)
   } catch (error) {
     if (seq === requestSeq) {
-      formError.value =
-        error instanceof Error ? `网络异常：${error.message}` : '网络异常，请检查网络后重试'
+      const message =
+        error instanceof Error
+          ? `网络异常：${safeErrorText(error, '请检查网络后重试')}`
+          : '网络异常，请检查网络后重试'
+      formError.value = message
+      const trace = safeTraceId((error as { traceId?: unknown } | null)?.traceId)
+      formErrorTrace.value = trace && !message.includes(trace) ? trace : ''
     }
   } finally {
     submitting.value = false
@@ -177,6 +190,7 @@ watch(isAdminEntry, () => {
   form.username = ''
   form.password = ''
   formError.value = ''
+  formErrorTrace.value = ''
   formRef.value?.clearValidate()
 })
 
@@ -262,6 +276,9 @@ onBeforeUnmount(stopTimer)
           show-icon
           :title="formError"
         />
+        <p v-if="formErrorTrace" class="login__trace" role="status">
+          请求编号：{{ formErrorTrace }}
+        </p>
 
         <el-button
           class="login__submit"

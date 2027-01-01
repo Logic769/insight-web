@@ -518,7 +518,7 @@ describe('检索页：取消在途请求、错误清理与搜索历史隔离', (
     resolveThird(makePayload([]))
   })
 
-  it('检索失败时清空旧卡片与错误态互斥；取消错误不显示为失败', async () => {
+  it('刷新失败保留旧卡片并标 stale/partial；取消错误不显示为失败', async () => {
     vi.mocked(searchArticles).mockResolvedValueOnce(makePayload([makeItem('a1')]))
     const { wrapper } = await mountAt('/search?q=申报')
     expect(wrapper.text()).toContain('关于申报 a1 的通知')
@@ -529,7 +529,11 @@ describe('检索页：取消在途请求、错误清理与搜索历史隔离', (
     await wrapper.find('form.searchbox').trigger('submit')
     await settle()
     expect(wrapper.text()).toContain('检索服务不可用')
-    expect(wrapper.text()).not.toContain('关于申报 a1 的通知')
+    // 新需求：失败时保留上次结果并标 partial，由横幅提示「刷新失败，显示上次结果」
+    expect(wrapper.text()).toContain('关于申报 a1 的通知')
+    expect(wrapper.text()).toContain('刷新失败，显示上次结果')
+    expect(wrapper.find('.search').attributes('data-state')).toBe('partial')
+    expect(wrapper.find('.search__stale-retry').exists()).toBe(true)
 
     vi.mocked(searchArticles).mockRejectedValueOnce(
       new HttpError(0, '请求已取消', { machineCode: 'canceled' }),
@@ -1001,5 +1005,56 @@ describe('检索页交互：搜索建议、历史/热词、清除与失败重试
     const { wrapper } = await mountAt('/search?category=industry_policy')
     expect(wrapper.find('.history').exists()).toBe(false)
     expect(wrapper.text()).toContain('没有找到相关公告')
+  })
+})
+
+describe('WP5 检索词表块独立错误/重试与 stale 重试', () => {
+  it('tags/sources/industries 任一失败可独立重试，不阻塞检索页', async () => {
+    vi.mocked(listTags)
+      .mockRejectedValueOnce(new Error('tags down'))
+      .mockResolvedValueOnce([{ id: 't1', name: '标签一', group: 'g', keywords: [], article_count: 1 }])
+    vi.mocked(listSources)
+      .mockRejectedValueOnce(new Error('sources down'))
+      .mockResolvedValueOnce([
+        { source: 'ctp_kjb', count: 1, avg_confidence: 1, latest_published_at: null },
+      ])
+    vi.mocked(listIndustries)
+      .mockRejectedValueOnce(new Error('industries down'))
+      .mockResolvedValueOnce([
+        { id: 'it', name: '信息技术', description: '', keywords: [], article_count: 1 },
+      ])
+    const { wrapper } = await mountAt('/search')
+    expect(wrapper.text()).toContain('标签词表加载失败')
+    expect(wrapper.text()).toContain('发布单位加载失败')
+    expect(wrapper.text()).toContain('行业领域加载失败')
+    const buttons = wrapper.findAll('.adv-meta-retry')
+    expect(buttons.length).toBeGreaterThanOrEqual(3)
+    for (const button of buttons) {
+      await button.trigger('click')
+      await flushPromises()
+    }
+    expect(wrapper.text()).not.toContain('标签词表加载失败')
+    expect(wrapper.text()).not.toContain('发布单位加载失败')
+    expect(wrapper.text()).not.toContain('行业领域加载失败')
+    expect(wrapper.text()).toContain('信息技术')
+  })
+
+  it('刷新失败后点重试可恢复新结果并清除 stale 提示', async () => {
+    vi.mocked(searchArticles)
+      .mockResolvedValueOnce(makePayload([makeItem('old')]))
+      .mockRejectedValueOnce(new Error('暂时不可用'))
+      .mockResolvedValueOnce(makePayload([makeItem('fresh')]))
+    const { wrapper } = await mountAt('/search?q=申报')
+    expect(wrapper.text()).toContain('关于申报 old 的通知')
+    const input = wrapper.find('#search-input')
+    await input.setValue('新词')
+    await wrapper.find('form.searchbox').trigger('submit')
+    await settle()
+    expect(wrapper.text()).toContain('关于申报 old 的通知')
+    expect(wrapper.find('.search__stale-retry').exists()).toBe(true)
+    await wrapper.find('.search__stale-retry').trigger('click')
+    await settle()
+    expect(wrapper.text()).toContain('关于申报 fresh 的通知')
+    expect(wrapper.text()).not.toContain('刷新失败，显示上次结果')
   })
 })

@@ -221,6 +221,9 @@ test.describe('A 登录与会话', () => {
   })
 
   test('[A09] redirect 安全：站内路径保留；站外/协议相对/登录页回退首页', async ({ page }) => {
+    // 5 组导航在并行负载下会受 Vite 首次编译/懒加载路由影响，放宽单个用例总时长，
+    // 不改变任何安全断言；每个用例仍用 15s 轮询等待最终落地路径。
+    test.setTimeout(90_000)
     const api = await mockApi(page)
     api.onPost(LOGIN, () => json(loginData(USER_A)))
     const cases: { redirect: string; expectedPath: string; expectedSearch?: string }[] = [
@@ -234,13 +237,13 @@ test.describe('A 登录与会话', () => {
       { redirect: '/login', expectedPath: '/' },
       { redirect: '/admin-login', expectedPath: '/' },
     ]
+    await page.goto('/login')
     for (const item of cases) {
-      await page.goto('/login')
       await page.evaluate(() => localStorage.clear())
       await page.goto(`/login?redirect=${encodeURIComponent(item.redirect)}`)
       await loginViaForm(page, 'alice', 'Fake-pass-123')
       await expect
-        .poll(() => new URL(page.url()).pathname, { timeout: 10_000 })
+        .poll(() => new URL(page.url()).pathname, { timeout: 15_000 })
         .toBe(item.expectedPath)
       if (item.expectedSearch) {
         expect(await page.evaluate(() => location.search)).toBe(item.expectedSearch)

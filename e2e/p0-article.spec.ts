@@ -335,7 +335,7 @@ test.describe('F 公告详情与清单', () => {
     await expect(page.locator('.tags .el-tag').nth(0)).toContainText('88%')
   })
 
-  test('[F10] 相关公告：同分类 limit=6 排除自身取 5；无分类不请求；失败静默', async ({ page }) => {
+  test('[F10] 相关公告：同分类 limit=6 排除自身取 5；无分类不请求；失败可局部重试', async ({ page }) => {
     const api = await mockApi(page)
     let category: string | null = 'project_application'
     let relatedFail = false
@@ -377,9 +377,14 @@ test.describe('F 公告详情与清单', () => {
     await page.reload()
     await expect(page.locator('.head__title')).toBeVisible()
     await expect(page.locator('.body--rich')).toBeVisible()
-    await page.waitForTimeout(250)
-    await expect(page.locator('.related')).toHaveCount(0)
+    await expect(page.locator('.related__error')).toContainText('同分类公告加载失败')
+    await expect(page.locator('.related__retry')).toBeVisible()
     await expect(page.locator('.el-alert')).toHaveCount(0)
+    // 局部重试只重发相关公告请求，恢复后正常渲染
+    relatedFail = false
+    await page.locator('.related__retry').click()
+    await expect(page.locator('.related .card')).toHaveCount(5)
+    await expect(page.locator('.related__error')).toHaveCount(0)
   })
 
   test('[F11] 收藏：初始状态、POST/DELETE、成功更新、快速重复点击防抖', async ({ page }) => {

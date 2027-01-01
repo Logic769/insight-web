@@ -24,7 +24,8 @@ import { formatLocalDateTime, formatRelativeTime } from '@/utils/format'
 import { mapWithConcurrency } from '@/utils/concurrency'
 import AppPager from '@/components/AppPager.vue'
 import EmptyState from '@/components/EmptyState.vue'
-import { HttpError, isCanceledError } from '@/api/http'
+import { HttpError, isCanceledError, recoveryActionText } from '@/api/http'
+import { safeErrorText } from '@/utils/safeMessage'
 import { forbiddenMessage, forbiddenStatusOf, type PageState } from '@/utils/pageState'
 import {
   batchRemoveFavorites,
@@ -158,11 +159,10 @@ function flash(message: string): void {
 }
 
 function describeError(error: unknown): string {
-  return error instanceof HttpError
-    ? error.message
-    : error instanceof Error
-      ? error.message
-      : '请求失败'
+  return safeErrorText(
+    error,
+    error instanceof HttpError ? recoveryActionText(error) : '请求失败',
+  )
 }
 
 function goLogin(): void {
@@ -978,6 +978,15 @@ const TABS: { key: TabKey; label: string }[] = [
         :closable="false"
         class="profile__notify"
       />
+      <el-button
+        v-if="favoritesError && favoritesState !== 'forbidden'"
+        class="retry-favorites"
+        type="primary"
+        plain
+        @click="loadFavorites"
+      >
+        {{ favoritesStale ? '重新加载收藏' : '重试加载收藏' }}
+      </el-button>
       <template v-if="favoritesState === 'forbidden'">
         <el-alert
           :title="favoritesError"
@@ -1134,6 +1143,15 @@ const TABS: { key: TabKey; label: string }[] = [
         :closable="false"
         class="profile__notify"
       />
+      <el-button
+        v-if="historyError && historyState !== 'forbidden'"
+        class="retry-history"
+        type="primary"
+        plain
+        @click="loadHistory"
+      >
+        {{ historyStale ? '重新加载历史' : '重试加载历史' }}
+      </el-button>
       <template v-if="historyState === 'forbidden'">
         <el-alert
           :title="historyError"
@@ -1229,6 +1247,15 @@ const TABS: { key: TabKey; label: string }[] = [
         :closable="false"
         class="profile__notify"
       />
+      <el-button
+        v-if="preferencesError"
+        class="retry-preferences"
+        type="primary"
+        plain
+        @click="loadPreferences"
+      >
+        重试读取设置
+      </el-button>
       <el-skeleton v-if="preferencesLoading" :rows="3" animated />
       <template v-else>
         <el-card shadow="never" class="settings__group">
@@ -1242,7 +1269,12 @@ const TABS: { key: TabKey; label: string }[] = [
               {{ item.name }}
             </el-checkbox>
           </el-checkbox-group>
-          <p v-if="industriesError" class="settings__hint" role="alert">{{ industriesError }}</p>
+          <p v-if="industriesError" class="settings__hint" role="alert">
+            {{ industriesError }}
+            <el-button link type="primary" class="retry-industries" @click="loadIndustries">
+              重试
+            </el-button>
+          </p>
           <p v-else-if="!industryOptions.length" class="settings__hint">暂无可选行业</p>
         </el-card>
 

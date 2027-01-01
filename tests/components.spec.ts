@@ -9,6 +9,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter, type Router } from 'vue-router'
 import type { NotificationItem } from '@/api/notifications'
 import { useAuthStore } from '@/stores/auth'
+import { HttpError } from '@/api/http'
 
 const notificationsApi = vi.hoisted(() => ({
   listNotifications: vi.fn(async () => ({ items: [] as NotificationItem[], total: 0, unread: 0 })),
@@ -528,7 +529,7 @@ describe('AppNav', () => {
     expect(wrapper.find('.nav__bell-panel').exists()).toBe(false)
   })
 
-  it('点击未读通知立即跳转，不等待标记已读接口返回', async () => {
+  it('点击未读通知等待服务端确认后才更新已读并跳转', async () => {
     const item: NotificationItem = {
       id: 9,
       article_id: 'art-9',
@@ -557,10 +558,15 @@ describe('AppNav', () => {
     await flushPromises()
     await wrapper.find('.nav__bell-item').trigger('click')
     await flushPromises()
-    expect(router.currentRoute.value.name).toBe('article')
+    // 服务端确认前不跳转、不改已读态
+    expect(router.currentRoute.value.name).not.toBe('article')
     expect(notificationsApi.markNotificationRead).toHaveBeenCalledWith(9)
+    expect(wrapper.find('.nav__badge').text()).toBe('1')
+    expect(wrapper.find('.nav__bell-item').classes()).toContain('nav__bell-item--unread')
     resolveRead({ ...item, read: true })
     await flushPromises()
+    expect(router.currentRoute.value.name).toBe('article')
+    expect(wrapper.find('.nav__badge').exists()).toBe(false)
   })
 
   it('登出或切换账号后清空上一位用户的未读角标', async () => {
@@ -738,5 +744,92 @@ describe('AppNav 通知轮询生命周期与弱网', () => {
     resolvePending({ items: [baseItem], total: 1, unread: 1 })
     await flushPromises()
     expect(wrapper.find('.nav__badge').exists()).toBe(false)
+  })
+})
+
+describe('AppNav WP5：服务端确认失败可重试与 Retry-After 轮询', () => {
+  const unread: NotificationItem = {
+    id: 3,
+    article_id: 'art-3',
+    kind: 'project_application',
+    title: '待读通知',
+    message: '通知内容',
+    created_at: '2026-12-31T10:00:00Z',
+    read_at: null,
+    read: false,
+    url: null,
+    source: null,
+    category: null,
+    published_at: null,
+  }
+
+  it('标记已读失败时保留未读与角标，显示错误并可再次点击重试', async () => {
+    notificationsApi.listNotifications.mockResolvedValue({ items: [unread], total: 1, unread: 1 })
+    notificationsApi.markNotificationRead
+      .mockRejectedValueOnce(new Error('标记已读暂不可用'))
+      .mockResolvedValueOnce({ ...unread, read: true, read_at: '2026-12-31T10:01:00Z' })
+    const { wrapper, router } = await mountWithRouter(AppNav)
+    await flushPromises()
+    await wrapper.find('.nav__bell-btn').trigger('click')
+    await flushPromises()
+    await wrapper.find('.nav__bell-item').trigger('click')
+    await flushPromises()
+
+    expect(router.currentRoute.value.name).toBe('home')
+    expect(wrapper.find('.nav__badge').text()).toBe('1')
+    expect(wrapper.find('.nav__bell-item').classes()).toContain('nav__bell-item--unread')
+    expect(wrapper.find('.nav__bell-error').text()).toContain('标记已读失败')
+
+    await wrapper.find('.nav__bell-item').trigger('click')
+    await flushPromises()
+    expect(notificationsApi.markNotificationRead).toHaveBeenCalledTimes(2)
+    expect(router.currentRoute.value.name).toBe('article')
+    expect(wrapper.find('.nav__badge').exists()).toBe(false)
+  })
+
+  it('轮询遇 429 Retry-After 时按服务端秒数重排下一次请求', async () => {
+    vi.useFakeTimers()
+    notificationsApi.listNotifications
+      .mockResolvedValueOnce({ items: [], total: 0, unread: 0 })
+      .mockRejectedValueOnce(new HttpError(429, '太频繁', { retryAfterSeconds: 120 }))
+      .mockResolvedValue({ items: [], total: 0, unread: 0 })
+    const { wrapper } = await mountWithRouter(AppNav)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(notificationsApi.listNotifications).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(notificationsApi.listNotifications).toHaveBeenCalledTimes(2)
+    // 服务端要求等待 120s：60s 后不得再次轮询
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(notificationsApi.listNotifications).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(notificationsApi.listNotifications).toHaveBeenCalledTimes(3)
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('等待期内收到更短 Retry-After 不提前缩短已有等待', async () => {
+    vi.useFakeTimers()
+    notificationsApi.listNotifications
+      .mockResolvedValueOnce({ items: [], total: 0, unread: 0 })
+      .mockRejectedValueOnce(new HttpError(429, '太频繁', { retryAfterSeconds: 120 }))
+      .mockRejectedValueOnce(new HttpError(429, '太频繁', { retryAfterSeconds: 30 }))
+      .mockRejectedValueOnce(new HttpError(429, '太频繁', { retryAfterSeconds: 30 }))
+      .mockResolvedValue({ items: [], total: 0, unread: 0 })
+    const { wrapper } = await mountWithRouter(AppNav)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(notificationsApi.listNotifications).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(notificationsApi.listNotifications).toHaveBeenCalledTimes(2)
+    // 等待期（t=60 -> t=180）内手动打开铃铛触发一次更短 30s 的 429：不得把下一次轮询提前
+    await wrapper.find('.nav__bell-btn').trigger('click')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(notificationsApi.listNotifications).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(notificationsApi.listNotifications).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(notificationsApi.listNotifications.mock.calls.length).toBeGreaterThanOrEqual(4)
+    wrapper.unmount()
+    vi.useRealTimers()
   })
 })

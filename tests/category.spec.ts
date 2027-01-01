@@ -11,6 +11,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter, type Router } from 'vue-router'
 import type { ArticleListItem, ArticleListPage } from '@/api/articles'
 import ArticleCard from '@/components/ArticleCard.vue'
+import { HttpError } from '@/api/http'
 
 vi.mock('@/api/articles', () => ({ listArticles: vi.fn() }))
 vi.mock('@/api/sources', async (importOriginal) => ({
@@ -461,8 +462,9 @@ describe('取消在途请求与筛选词表降级', () => {
     vi.mocked(listSources).mockRejectedValue(new Error('sources down'))
     vi.mocked(listIndustries).mockRejectedValue(new Error('industries down'))
     const { wrapper } = await mountPage()
-    expect(wrapper.text()).toContain('发布单位加载失败，其他筛选不受影响')
-    expect(wrapper.text()).toContain('行业领域加载失败，其他筛选不受影响')
+    expect(wrapper.text()).toContain('发布单位加载失败：sources down')
+    expect(wrapper.text()).toContain('行业领域加载失败：industries down')
+    expect(wrapper.findAll('button').some((node) => node.text().trim() === '重试')).toBe(true)
     expect(wrapper.text()).toContain('标题 a1')
   })
 
@@ -538,5 +540,69 @@ describe('WP9 分类浏览分页口径（R2）', () => {
     const status = wrapper.find('.status').text()
     expect(status).toContain('至少 20 条公告（总数未确认）')
     expect(status).not.toContain('共 20 条公告')
+  })
+})
+
+describe('WP5 分类页统一状态、权限态与局部重试', () => {
+  it('刷新失败保留旧数据并标 partial，可重试恢复', async () => {
+    const { wrapper } = await mountPage()
+    expect(wrapper.find('.category').attributes('data-state')).toBe('loaded')
+    expect(wrapper.text()).toContain('标题 a1')
+    vi.mocked(listArticles).mockRejectedValueOnce(new Error('刷新服务不可用'))
+    await buttonByText(wrapper, '政策类')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.category').attributes('data-state')).toBe('partial')
+    expect(wrapper.text()).toContain('标题 a1')
+    expect(wrapper.text()).toContain('刷新失败，显示上次结果：刷新服务不可用')
+    vi.mocked(listArticles).mockResolvedValueOnce(makePage([makeItem('fresh')]))
+    await wrapper.find('.block-stale__retry').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('标题 fresh')
+    expect(wrapper.find('.category').attributes('data-state')).toBe('loaded')
+  })
+
+  it('401/403 映射权限态：401 提供重新登录入口，403 提示无权限', async () => {
+    vi.mocked(listArticles).mockRejectedValueOnce(new HttpError(401, '未登录'))
+    const first = await mountPage()
+    expect(first.wrapper.find('.category').attributes('data-state')).toBe('forbidden')
+    expect(first.wrapper.text()).toContain('登录状态已失效')
+    expect(first.wrapper.text()).toContain('重新登录')
+
+    vi.mocked(listArticles).mockRejectedValueOnce(new HttpError(403, '无权限'))
+    const second = await mountPage()
+    expect(second.wrapper.find('.category').attributes('data-state')).toBe('forbidden')
+    expect(second.wrapper.text()).toContain('无权限查看分类公告')
+    expect(second.wrapper.text()).toContain('联系管理员')
+  })
+
+  it('来源/行业词表失败可单块重试且不阻塞列表', async () => {
+    vi.mocked(listSources)
+      .mockRejectedValueOnce(new Error('sources down'))
+      .mockResolvedValueOnce([
+        { source: 'ctp_kjb', count: 3, avg_confidence: 0.8, latest_published_at: null },
+      ])
+    vi.mocked(listIndustries)
+      .mockRejectedValueOnce(new Error('industries down'))
+      .mockResolvedValueOnce([
+        {
+          id: 'next_gen_it',
+          name: '新一代信息技术',
+          description: '',
+          keywords: [],
+          article_count: 1,
+        },
+      ])
+    const { wrapper } = await mountPage()
+    expect(wrapper.text()).toContain('标题 a1')
+    const errorRows = wrapper.findAll('.adv-row[data-state="error"]')
+    expect(errorRows).toHaveLength(2)
+    await errorRows[0]!.find('.adv-retry').trigger('click')
+    await flushPromises()
+    expect(vi.mocked(listSources)).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('长春高新区')
+    await wrapper.findAll('.adv-row[data-state="error"]')[0]!.find('.adv-retry').trigger('click')
+    await flushPromises()
+    expect(vi.mocked(listIndustries)).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('新一代信息技术')
   })
 })

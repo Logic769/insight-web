@@ -28,7 +28,7 @@ import {
 import { HttpError } from '@/api/http'
 import { useJobPolling, type JobStopReason } from '@/composables/useJobPolling'
 import type { PageState } from '@/utils/pageState'
-import { userSafeMessage } from '@/utils/safeMessage'
+import { safeErrorText, userSafeMessage } from '@/utils/safeMessage'
 
 const route = useRoute()
 const router = useRouter()
@@ -36,8 +36,8 @@ const jobIdInput = ref('')
 const { snapshot, start, refreshNow, stopPolling } = useJobPolling()
 
 function describeError(error: unknown): string {
-  if (error instanceof HttpError) return userSafeMessage(error.message, '请求失败')
-  return userSafeMessage(error instanceof Error ? error.message : '', '请求失败')
+  if (error instanceof HttpError) return safeErrorText(error, '请求失败')
+  return safeErrorText(error, '请求失败')
 }
 
 /** WP9 v2 冻结的客户端视图状态：不伪造 cancelled，paused/partial/degraded 由字段派生 */

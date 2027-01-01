@@ -161,8 +161,9 @@ test.describe('G 契约、弱网与作业状态', () => {
     expect(categoryCalls()[0].status).toBe(401)
     mode = '403'
     await loginAs(page, USER_A, '/category')
-    await expect(page.locator('.empty__title')).toHaveText('公告加载失败')
-    await expect(page.locator('.empty__desc')).toContainText('当前账号无权执行该操作')
+    await expect(page.locator('.category')).toHaveAttribute('data-state', 'forbidden')
+    await expect(page.locator('.empty__title')).toHaveText('无权限查看分类公告')
+    await expect(page.locator('.empty__desc')).toContainText('请联系管理员')
     await expect(page).toHaveURL(/\/category/)
     await page.waitForTimeout(600)
     stored = await storageSnapshot(page)

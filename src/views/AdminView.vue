@@ -102,10 +102,7 @@ function flash(text: string): void {
   }, 3000)
 }
 function describeError(err: unknown): string {
-  return safeErrorText(
-    err,
-    err instanceof HttpError ? recoveryActionText(err) : '请求失败',
-  )
+  return safeErrorText(err, err instanceof HttpError ? recoveryActionText(err) : '请求失败')
 }
 function retryActiveTab(): void {
   const tab = activeTab.value
@@ -276,6 +273,7 @@ const siteForm = ref<AdminSiteInput>(emptySiteForm())
 
 let sitesRequestId = 0
 const siteBusy = reactive<Record<string, boolean>>({})
+type RefreshOutcome = 'ok' | 'failed' | 'superseded'
 function nextIdemKey(): string {
   return `admin-${createRequestId()}`
 }
@@ -284,20 +282,21 @@ function appendRefreshHint(message: string, hint: string): string {
   return message ? `${message}（${hint}）` : hint
 }
 
-async function loadSites(): Promise<boolean> {
+async function loadSites(): Promise<RefreshOutcome> {
   const requestId = ++sitesRequestId
   const controller = startTabController('sites')
   loadingByTab.sites = true
   errorByTab.sites = ''
   try {
     const next = await listAdminSites({ signal: controller.signal })
-    if (requestId !== sitesRequestId) return false
+    if (requestId !== sitesRequestId) return 'superseded'
     sites.value = next
-    return true
+    return 'ok'
   } catch (err) {
-    if (isCanceledError(err) || controller.signal.aborted) return false
-    if (requestId === sitesRequestId) errorByTab.sites = describeError(err)
-    return false
+    if (requestId !== sitesRequestId) return 'superseded'
+    if (isCanceledError(err) || controller.signal.aborted) return 'superseded'
+    errorByTab.sites = describeError(err)
+    return 'failed'
   } finally {
     if (requestId === sitesRequestId) {
       loadingByTab.sites = false
@@ -370,11 +369,13 @@ async function submitSite(): Promise<void> {
     siteModalOpen.value = false
     // 仅刷新成功才对账；刷新失败保留真实错误并提示手动确认，不伪造「未生效」
     const refreshed = await loadSites()
-    if (!refreshed) {
-      errorByTab.sites = appendRefreshHint(
-        errorByTab.sites,
-        '保存操作可能已生效，请手动刷新站点列表确认',
-      )
+    if (refreshed !== 'ok') {
+      if (refreshed === 'failed') {
+        errorByTab.sites = appendRefreshHint(
+          errorByTab.sites,
+          '保存操作可能已生效，请手动刷新站点列表确认',
+        )
+      }
       return
     }
     if (savedName && !sites.value.some((row) => row.name === savedName)) {
@@ -384,7 +385,8 @@ async function submitSite(): Promise<void> {
     if (err instanceof HttpError && err.status === 409 && editingSiteName.value === null) {
       // 创建 409：站点名可能已存在（超时重试/并发创建）；刷新列表按服务端状态对账
       const refreshed = await loadSites()
-      if (!refreshed) {
+      if (refreshed === 'superseded') return
+      if (refreshed === 'failed') {
         const hint = appendRefreshHint(
           errorByTab.sites,
           '创建操作可能已生效，请手动刷新站点列表确认',
@@ -398,7 +400,7 @@ async function submitSite(): Promise<void> {
         return
       }
       const exists = sites.value.some((row) => row.name === siteForm.value.name.trim())
-      if (refreshed && exists) {
+      if (exists) {
         siteModalOpen.value = false
         flash('站点已存在（可能此前保存已生效），请以列表为准')
         return
@@ -425,11 +427,13 @@ async function removeSite(site: AdminSite): Promise<void> {
     await deleteAdminSite(site.name)
     flash('站点已删除')
     const refreshed = await loadSites()
-    if (!refreshed) {
-      errorByTab.sites = appendRefreshHint(
-        errorByTab.sites,
-        '删除操作可能已生效，请手动刷新站点列表确认',
-      )
+    if (refreshed !== 'ok') {
+      if (refreshed === 'failed') {
+        errorByTab.sites = appendRefreshHint(
+          errorByTab.sites,
+          '删除操作可能已生效，请手动刷新站点列表确认',
+        )
+      }
       return
     }
     if (sites.value.some((row) => row.name === site.name)) {
@@ -450,11 +454,13 @@ async function toggleSite(site: AdminSite): Promise<void> {
   try {
     await updateAdminSite(site.name, { enabled: target })
     const refreshed = await loadSites()
-    if (!refreshed) {
-      errorByTab.sites = appendRefreshHint(
-        errorByTab.sites,
-        '启停操作可能已生效，请手动刷新站点列表确认',
-      )
+    if (refreshed !== 'ok') {
+      if (refreshed === 'failed') {
+        errorByTab.sites = appendRefreshHint(
+          errorByTab.sites,
+          '启停操作可能已生效，请手动刷新站点列表确认',
+        )
+      }
       return
     }
     const confirmed = sites.value.find((row) => row.name === site.name)
@@ -501,33 +507,38 @@ const tempPasswordNotice = ref('')
 let usersRequestId = 0
 const userBusy = reactive<Record<string, boolean>>({})
 let userCreateKey = ''
+let userCreateSnapshot = ''
 const resetKeys: Record<number, string> = {}
 
-async function loadUsers(): Promise<boolean> {
+async function loadUsers(): Promise<RefreshOutcome> {
   const requestId = ++usersRequestId
   const controller = startTabController('users')
   loadingByTab.users = true
   errorByTab.users = ''
   try {
-    const result = await listAdminUsers({
-      q: appliedUserQuery.value,
-      role: appliedUserRole.value,
-      status: appliedUserStatus.value,
-      limit: USER_PAGE_SIZE,
-      offset: (userPage.value - 1) * USER_PAGE_SIZE,
-    }, { signal: controller.signal })
-    if (requestId !== usersRequestId) return false
+    const result = await listAdminUsers(
+      {
+        q: appliedUserQuery.value,
+        role: appliedUserRole.value,
+        status: appliedUserStatus.value,
+        limit: USER_PAGE_SIZE,
+        offset: (userPage.value - 1) * USER_PAGE_SIZE,
+      },
+      { signal: controller.signal },
+    )
+    if (requestId !== usersRequestId) return 'superseded'
     users.value = result.items
     userTotal.value = result.total
     if (!result.items.length && userPage.value > 1) {
       userPage.value = Math.min(userPage.value - 1, userPages.value)
       return await loadUsers()
     }
-    return true
+    return 'ok'
   } catch (err) {
-    if (isCanceledError(err) || controller.signal.aborted) return false
-    if (requestId === usersRequestId) errorByTab.users = describeError(err)
-    return false
+    if (requestId !== usersRequestId) return 'superseded'
+    if (isCanceledError(err) || controller.signal.aborted) return 'superseded'
+    errorByTab.users = describeError(err)
+    return 'failed'
   } finally {
     if (requestId === usersRequestId) {
       loadingByTab.users = false
@@ -554,6 +565,7 @@ function openUserCreate(): void {
   userForm.value = { username: '', display_name: '', department: '', role: 'user', password: '' }
   userModalError.value = ''
   userCreateKey = nextIdemKey()
+  userCreateSnapshot = ''
   // 不清空 tempPassword：刚重置的临时密码只显示一次，打开又关掉弹窗不能把它弄丢
   userModalOpen.value = true
 }
@@ -576,16 +588,23 @@ async function submitUser(): Promise<void> {
   userSaving.value = true
   tempPasswordNotice.value = ''
   const usedExplicitPassword = Boolean(userForm.value.password)
+  const createPayload = {
+    username: userForm.value.username.trim(),
+    display_name: userForm.value.display_name,
+    department: userForm.value.department,
+    role: userForm.value.role,
+    ...(userForm.value.password ? { password: userForm.value.password } : {}),
+  }
+  const createSnapshot = JSON.stringify(createPayload)
   try {
-    if (!userCreateKey) userCreateKey = nextIdemKey()
-    const created = await createAdminUser({
-      username: userForm.value.username.trim(),
-      display_name: userForm.value.display_name,
-      department: userForm.value.department,
-      role: userForm.value.role,
-      ...(userForm.value.password ? { password: userForm.value.password } : {}),
-    }, { idempotencyKey: userCreateKey })
+    // 幂等键绑定请求体快照：同参数失败重试复用旧键，改了参数就换新键避免 409 冲突
+    if (!userCreateKey || userCreateSnapshot !== createSnapshot) {
+      userCreateKey = nextIdemKey()
+      userCreateSnapshot = createSnapshot
+    }
+    const created = await createAdminUser(createPayload, { idempotencyKey: userCreateKey })
     userCreateKey = ''
+    userCreateSnapshot = ''
     const replayed = created.replayed === true || created.temporary_password_redacted === true
     const temp =
       typeof created.temporary_password === 'string' &&
@@ -611,11 +630,13 @@ async function submitUser(): Promise<void> {
       flash('账号已创建，但临时密码未返回，请重新生成')
     }
     const refreshed = await loadUsers()
-    if (!refreshed) {
-      errorByTab.users = appendRefreshHint(
-        errorByTab.users,
-        '账号创建可能已生效，请手动刷新账号列表确认',
-      )
+    if (refreshed !== 'ok') {
+      if (refreshed === 'failed') {
+        errorByTab.users = appendRefreshHint(
+          errorByTab.users,
+          '账号创建可能已生效，请手动刷新账号列表确认',
+        )
+      }
     }
   } catch (err) {
     if (userModalOpen.value && activeTab.value === 'users') {
@@ -640,11 +661,13 @@ async function patchUser(
     await updateAdminUser(user.id, patch)
     flash('账号已更新')
     const refreshed = await loadUsers()
-    if (!refreshed) {
-      errorByTab.users = appendRefreshHint(
-        errorByTab.users,
-        '账号操作可能已生效，请手动刷新账号列表确认',
-      )
+    if (refreshed !== 'ok') {
+      if (refreshed === 'failed') {
+        errorByTab.users = appendRefreshHint(
+          errorByTab.users,
+          '账号操作可能已生效，请手动刷新账号列表确认',
+        )
+      }
       return
     }
     const confirmed = users.value.find((row) => row.id === user.id)
@@ -693,11 +716,13 @@ async function resetPassword(user: AdminUser): Promise<void> {
         flash('密码已重置，但临时密码未返回，请重新生成')
       }
       const refreshed = await loadUsers()
-      if (!refreshed) {
-        errorByTab.users = appendRefreshHint(
-          errorByTab.users,
-          '重置可能已生效，请手动刷新账号列表确认',
-        )
+      if (refreshed !== 'ok') {
+        if (refreshed === 'failed') {
+          errorByTab.users = appendRefreshHint(
+            errorByTab.users,
+            '重置可能已生效，请手动刷新账号列表确认',
+          )
+        }
       }
     } catch (err) {
       errorByTab.users = describeError(err)
@@ -731,14 +756,17 @@ async function loadLogs(): Promise<void> {
   loadingByTab.logs = true
   errorByTab.logs = ''
   try {
-    const result = await listOperationLogs({
-      action: appliedLogAction.value,
-      username: appliedLogUsername.value.trim(),
-      date_from: appliedLogDateFrom.value,
-      date_to: appliedLogDateTo.value,
-      limit: LOG_PAGE_SIZE,
-      offset: (logPage.value - 1) * LOG_PAGE_SIZE,
-    }, { signal: controller.signal })
+    const result = await listOperationLogs(
+      {
+        action: appliedLogAction.value,
+        username: appliedLogUsername.value.trim(),
+        date_from: appliedLogDateFrom.value,
+        date_to: appliedLogDateTo.value,
+        limit: LOG_PAGE_SIZE,
+        offset: (logPage.value - 1) * LOG_PAGE_SIZE,
+      },
+      { signal: controller.signal },
+    )
     if (requestId !== logsRequestId) return
     logs.value = result.items
     logTotal.value = result.total
@@ -853,13 +881,7 @@ onMounted(() => {
       :closable="false"
       class="notice notice--error"
     />
-    <el-button
-      v-if="error"
-      class="admin__retry"
-      type="primary"
-      plain
-      @click="retryActiveTab"
-    >
+    <el-button v-if="error" class="admin__retry" type="primary" plain @click="retryActiveTab">
       重试
     </el-button>
     <p v-if="loading" class="notice muted">加载中…</p>
@@ -912,12 +934,7 @@ onMounted(() => {
     </div>
 
     <!-- 站点管理 -->
-    <div
-      v-else-if="activeTab === 'sites'"
-      class="panel"
-      data-tab="sites"
-      :data-state="tabState"
-    >
+    <div v-else-if="activeTab === 'sites'" class="panel" data-tab="sites" :data-state="tabState">
       <div class="toolbar">
         <el-button type="primary" @click="openSiteCreate">新增站点</el-button>
         <span class="muted">共 {{ sites.length }} 个站点</span>
@@ -983,12 +1000,7 @@ onMounted(() => {
     </div>
 
     <!-- 账号管理 -->
-    <div
-      v-else-if="activeTab === 'users'"
-      class="panel"
-      data-tab="users"
-      :data-state="tabState"
-    >
+    <div v-else-if="activeTab === 'users'" class="panel" data-tab="users" :data-state="tabState">
       <div class="toolbar">
         <el-input
           v-model="userQuery"

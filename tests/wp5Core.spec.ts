@@ -7,7 +7,9 @@ vi.mock('axios', () => {
     interceptors: { request: { use: vi.fn() }, response: { use: vi.fn() } },
   }
   const isAxiosError = (error: unknown): boolean =>
-    typeof error === 'object' && error !== null && (error as { isAxiosError?: boolean }).isAxiosError === true
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { isAxiosError?: boolean }).isAxiosError === true
   return { default: { create: vi.fn(() => instance), isAxiosError }, isAxiosError }
 })
 
@@ -29,11 +31,20 @@ describe('WP5 trace ID 与错误脱敏', () => {
   it('每个逻辑请求生成并透传 X-Request-ID，重试沿用同一 ID', async () => {
     requestMock.mockRejectedValue({
       isAxiosError: true,
-      response: { status: 503, statusText: 'ERR', headers: {}, data: { code: 50301, msg: '服务忙' } },
+      response: {
+        status: 503,
+        statusText: 'ERR',
+        headers: {},
+        data: { code: 50301, msg: '服务忙' },
+      },
     })
-    await expect(http.get('/v1/tags', { retries: 1, retryBaseDelayMs: 1, retryMaxDelayMs: 5 })).rejects.toBeInstanceOf(HttpError)
+    await expect(
+      http.get('/v1/tags', { retries: 1, retryBaseDelayMs: 1, retryMaxDelayMs: 5 }),
+    ).rejects.toBeInstanceOf(HttpError)
     expect(requestMock).toHaveBeenCalledTimes(2)
-    const ids = requestMock.mock.calls.map((call) => (call[0] as { headers: Record<string, string> }).headers['X-Request-ID'])
+    const ids = requestMock.mock.calls.map(
+      (call) => (call[0] as { headers: Record<string, string> }).headers['X-Request-ID'],
+    )
     expect(typeof ids[0]).toBe('string')
     expect(ids[0]).toBeTruthy()
     expect(ids[1]).toBe(ids[0])
@@ -49,7 +60,9 @@ describe('WP5 trace ID 与错误脱敏', () => {
         data: { code: 42901, msg: '太频繁' },
       },
     })
-    const error = await http.get('/v1/articles', { retries: 0, requestId: 'client-trace-1' }).catch((e) => e)
+    const error = await http
+      .get('/v1/articles', { retries: 0, requestId: 'client-trace-1' })
+      .catch((e) => e)
     expect(error).toBeInstanceOf(HttpError)
     expect(errors(error).traceId).toBe('server-trace-9')
     const config = requestMock.mock.calls[0]?.[0] as { headers: Record<string, string> }
@@ -113,7 +126,9 @@ function errors(value: unknown): HttpError {
 describe('WP5 Retry-After 工具有界解析', () => {
   it('解析秒数与绝对时刻，并截断到上限；非限流错误返回 null', () => {
     expect(retryAfterDelayMs(new HttpError(429, 'x', { retryAfterSeconds: 12 }))).toBe(12000)
-    expect(retryAfterDelayMs(new HttpError(503, 'x', { retryAfterSeconds: 99999 }))).toBe(RETRY_AFTER_MAX_MS)
+    expect(retryAfterDelayMs(new HttpError(503, 'x', { retryAfterSeconds: 99999 }))).toBe(
+      RETRY_AFTER_MAX_MS,
+    )
     const at = new Date(1_000_000 + 5000).toISOString()
     expect(retryAfterDelayMs({ status: 429, retryAfterAt: at }, { nowMs: 1_000_000 })).toBe(5000)
     expect(retryAfterDelayMs(new HttpError(400, 'bad', { retryAfterSeconds: 5 }))).toBeNull()
@@ -123,38 +138,76 @@ describe('WP5 Retry-After 工具有界解析', () => {
 
 describe('WP5 图片懒加载增强', () => {
   it('补 loading/decoding 且不重复、不改已有属性与宽高', () => {
-    const out = enhanceLazyImages('<p><img src="a.png"><img src="b.png" width="10" height="20" loading="eager"></p>')
+    const out = enhanceLazyImages(
+      '<p><img src="a.png"><img src="b.png" width="10" height="20" loading="eager"></p>',
+    )
     expect(out).toBe(
       '<p><img decoding="async" loading="lazy" src="a.png"><img decoding="async" src="b.png" width="10" height="20" loading="eager"></p>',
     )
-    expect(enhanceLazyImages('<img loading="lazy" decoding="async" src="x">')).toBe('<img loading="lazy" decoding="async" src="x">')
+    expect(enhanceLazyImages('<img loading="lazy" decoding="async" src="x">')).toBe(
+      '<img loading="lazy" decoding="async" src="x">',
+    )
+  })
+
+  it('属性引号内的 `>` 不提前截断标签，属性值里的 loading= 不误判为已有属性', () => {
+    const quotedGt = '<img title="a > b" loading="eager" decoding="sync" src="x">'
+    expect(enhanceLazyImages(quotedGt)).toBe(quotedGt)
+    expect(enhanceLazyImages("<img title='a > b' src='x'>")).toBe(
+      '<img decoding="async" loading="lazy" title=\'a > b\' src=\'x\'>',
+    )
+    expect(enhanceLazyImages('<img alt="loading=eager" src="x">')).toBe(
+      '<img decoding="async" loading="lazy" alt="loading=eager" src="x">',
+    )
+    expect(enhanceLazyImages('<img data-loading="eager" decoding="sync" src="x">')).toBe(
+      '<img loading="lazy" data-loading="eager" decoding="sync" src="x">',
+    )
   })
 })
 
 describe('WP5 缓存 auth namespace 与 single-flight', () => {
   it('sources/industries/tags 缓存按 token 隔离，切换用户后重新请求', async () => {
-    resetSourceCache(); resetIndustryCache(); resetTagCache()
+    resetSourceCache()
+    resetIndustryCache()
+    resetTagCache()
     const get = vi.spyOn(http, 'get').mockImplementation(async (path: string) => {
-      if (path === '/v1/sources') return { data: [{ source: 's1', count: 1, avg_confidence: 1, latest_published_at: null }] } as never
-      if (path === '/v1/industries') return { data: [{ id: 'it', name: 'IT', description: '', keywords: [], article_count: 1 }] } as never
+      if (path === '/v1/sources')
+        return {
+          data: [{ source: 's1', count: 1, avg_confidence: 1, latest_published_at: null }],
+        } as never
+      if (path === '/v1/industries')
+        return {
+          data: [{ id: 'it', name: 'IT', description: '', keywords: [], article_count: 1 }],
+        } as never
       return { data: [{ id: 't', name: 'T', group: 'g', keywords: [], article_count: 1 }] } as never
     })
     setAuthToken('token-a')
-    await listSources(); await listIndustries(); await listTags()
-    await listSources(); await listIndustries(); await listTags()
+    await listSources()
+    await listIndustries()
+    await listTags()
+    await listSources()
+    await listIndustries()
+    await listTags()
     expect(get).toHaveBeenCalledTimes(3)
     setAuthToken('token-b')
-    await listSources(); await listIndustries(); await listTags()
+    await listSources()
+    await listIndustries()
+    await listTags()
     expect(get).toHaveBeenCalledTimes(6)
     setAuthToken('')
-    await listSources(); await listIndustries(); await listTags()
+    await listSources()
+    await listIndustries()
+    await listTags()
     expect(get).toHaveBeenCalledTimes(9)
   })
 
   it('tags 并发请求 single-flight，只发一次底层请求', async () => {
     resetTagCache()
     let resolveFetch!: (value: { data: unknown[] }) => void
-    const get = vi.spyOn(http, 'get').mockReturnValue(new Promise((resolve) => { resolveFetch = resolve }) as never)
+    const get = vi.spyOn(http, 'get').mockReturnValue(
+      new Promise((resolve) => {
+        resolveFetch = resolve
+      }) as never,
+    )
     const p1 = listTags()
     const p2 = listTags()
     expect(get).toHaveBeenCalledTimes(1)

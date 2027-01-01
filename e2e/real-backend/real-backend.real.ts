@@ -34,14 +34,18 @@ test.describe('真实隔离后端 P0', () => {
     await page.goto('/search?q=')
     const input = page.locator('#search-input')
     await input.fill('申报')
-    await page.locator('form.searchbox button[type="submit"], form.searchbox .el-button--primary').first().click()
-    await expect(page.locator('.search')).not.toHaveAttribute('data-state', 'error')
+    await page
+      .locator('form.searchbox button[type="submit"], form.searchbox .el-button--primary')
+      .first()
+      .click()
+    await expect(page.locator('.search')).toHaveAttribute('data-state', /^(loaded|partial)$/, {
+      timeout: 20_000,
+    })
     const firstCard = page.locator('.results .card').first()
-    if (await firstCard.count()) {
-      await firstCard.getByText('查看详情').click()
-      await expect(page.locator('.article')).toBeVisible()
-      await expect(page.locator('.head__title')).toBeVisible()
-    }
+    await expect(firstCard).toBeVisible({ timeout: 20_000 })
+    await firstCard.getByText('查看详情').click()
+    await expect(page.locator('.article')).toBeVisible()
+    await expect(page.locator('.head__title')).toBeVisible()
   })
 
   test('[REAL-03] 收藏动作经服务端确认并对账', async ({ page }) => {
@@ -53,6 +57,7 @@ test.describe('真实隔离后端 P0', () => {
   test('[REAL-04] 权限边界：普通用户不可进入管理控制台', async ({ page }) => {
     await login(page)
     await page.goto('/admin')
-    await expect(page.locator('.forbidden, .el-result')).toBeVisible({ timeout: 20_000 })
+    await expect(page.locator('.el-result')).toBeVisible({ timeout: 20_000 })
+    await expect(page.locator('.el-result__title')).toContainText('403')
   })
 })

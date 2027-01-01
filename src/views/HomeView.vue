@@ -173,6 +173,8 @@ function startBlock(
   key: BlockKey,
   force: boolean,
 ): { seq: number; controller: AbortController } | null {
+  // 服务端 Retry-After 等待门槛对自动刷新、总刷新与各区块直接重试一律生效
+  if (Date.now() < retryNotBefore) return null
   if (inFlight[key] && !force) return null
   if (force) controllers[key]?.abort()
   const block = blocks[key]
@@ -268,14 +270,13 @@ async function loadDistribution(force = false): Promise<void> {
     finishBlock('distribution', seq, controller, '')
     return
   }
-  const rejected =
-    statsResult.status === 'rejected'
-      ? statsResult.reason
-      : categoriesResult.status === 'rejected'
-        ? categoriesResult.reason
-        : null
-  if (isCanceledError(rejected)) return
-  noteRetryAfter(rejected)
+  const rejectedReasons: unknown[] = []
+  if (statsResult.status === 'rejected') rejectedReasons.push(statsResult.reason)
+  if (categoriesResult.status === 'rejected') rejectedReasons.push(categoriesResult.reason)
+  // 两个子请求可能分别带 Retry-After：先全部记录等待门槛，再单独挑展示用的错误
+  for (const reason of rejectedReasons) noteRetryAfter(reason)
+  const rejected = rejectedReasons.find((reason) => !isCanceledError(reason)) ?? rejectedReasons[0]
+  if (rejected === undefined || isCanceledError(rejected)) return
   const status = forbiddenStatusOf(rejected)
   finishBlock(
     'distribution',

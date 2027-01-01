@@ -9,14 +9,20 @@ import { defineConfig } from '@playwright/test'
  *   npx playwright test -c playwright.real.config.ts
  */
 for (const key of Object.keys(process.env)) {
-  if (/^(http|https|all|no)_proxy$/i.test(key) || /^node_use_env_proxy$/i.test(key)) delete process.env[key]
+  if (/^(http|https|all|no)_proxy$/i.test(key) || /^node_use_env_proxy$/i.test(key))
+    delete process.env[key]
 }
 
 const backend = process.env.REAL_E2E_BACKEND_URL ?? ''
 const ack = process.env.REAL_E2E_ACK_ISOLATED === '1'
-if (!ack) throw new Error('Refusing to run real-backend E2E: set REAL_E2E_ACK_ISOLATED=1 after confirming isolated temp DB/user')
+if (!ack)
+  throw new Error(
+    'Refusing to run real-backend E2E: set REAL_E2E_ACK_ISOLATED=1 after confirming isolated temp DB/user',
+  )
 if (!/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(backend)) {
-  throw new Error('REAL_E2E_BACKEND_URL must be loopback http://127.0.0.1:<port> (never production)')
+  throw new Error(
+    'REAL_E2E_BACKEND_URL must be loopback http://127.0.0.1:<port> (never production)',
+  )
 }
 const port = Number(process.env.REAL_E2E_PORT ?? 4319)
 const baseURL = `http://127.0.0.1:${port}`
@@ -44,6 +50,11 @@ export default defineConfig({
     url: baseURL,
     reuseExistingServer: false,
     timeout: 120_000,
-    env: { ...process.env, NODE_ENV: 'development', VITE_API_BASE_URL: backend },
+    env: {
+      ...process.env,
+      NODE_ENV: 'development',
+      VITE_API_BASE_URL: '/api',
+      INSIGHT_API_URL: backend,
+    },
   },
 })

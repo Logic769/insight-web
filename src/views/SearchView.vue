@@ -352,11 +352,7 @@ const forbiddenStatus = ref<401 | 403 | 0>(0)
 const refreshing = ref(false)
 /** 刷新失败但仍有上次结果可展示：保留旧数据并标 partial/stale */
 const hasStaleData = computed(() =>
-  Boolean(
-    error.value &&
-      !forbiddenStatus.value &&
-      (allSearchItems.value.length > 0 || browseItems.value.length > 0),
-  ),
+  Boolean(error.value && !forbiddenStatus.value && cards.value.length > 0),
 )
 const searchState = computed<PageState>(() => {
   if (forbiddenStatus.value) return 'forbidden'
@@ -677,12 +673,18 @@ const searchScopeKey = computed(() =>
   JSON.stringify({ q: submitted.value, browse: browseCategory.value }),
 )
 let lastLoadedScope = ''
+/** 最近一次成功的浏览结果所属的分页上下文：请求失败时恢复到它，避免旧卡片配新页码/新页大小 */
+let browseLoadedPage = 1
+let browseLoadedPageSize = 10
+/** 失败浏览请求的目标分页参数：旧结果仍显示时，重试按这个目标重发 */
+let failedBrowseTarget: { page: number; pageSize: number } | null = null
 
 async function run(): Promise<void> {
   requestController?.abort()
   const controller = new AbortController()
   requestController = controller
   const requestId = latest.next()
+  failedBrowseTarget = null
   // 自定义区间倒置：后端会返回空集，用户会误以为真的没数据；不发请求，由状态行提示接管。
   // 放在这里而不是只在日期变更时拦：改其它筛选/排序同样会走到 run()。
   if (rangeInvalid.value) {
@@ -701,6 +703,8 @@ async function run(): Promise<void> {
   const scope = searchScopeKey.value
   refreshing.value =
     scope === lastLoadedScope && Boolean(payload.value || browseItems.value.length > 0)
+  const requestedPage = page.value
+  const requestedPageSize = pageSize.value
   loading.value = true
   error.value = ''
   forbiddenStatus.value = 0
@@ -740,8 +744,8 @@ async function run(): Promise<void> {
         publishedFrom: range.from || undefined,
         publishedTo: range.to || undefined,
         sort: effectiveBrowseSort.value,
-        limit: pageSize.value,
-        offset: (page.value - 1) * pageSize.value,
+        limit: requestedPageSize,
+        offset: (requestedPage - 1) * requestedPageSize,
         signal: controller.signal,
       })
       if (!latest.isCurrent(requestId)) return
@@ -764,11 +768,13 @@ async function run(): Promise<void> {
       }))
       browseTotal.value = result.total
       browseUndated.value = result.undatedExcluded
+      browseLoadedPage = requestedPage
+      browseLoadedPageSize = requestedPageSize
       payload.value = null
       elapsedMs.value = null
       // 服务端分页：总数只有拿到结果才知道，越界时回到最后一页重取（与分类页同礼）
-      const lastPage = Math.max(1, Math.ceil(result.total / pageSize.value))
-      if (page.value > lastPage) {
+      const lastPage = Math.max(1, Math.ceil(result.total / requestedPageSize))
+      if (requestedPage > lastPage) {
         page.value = lastPage
         const nextQuery = queryOf(currentState())
         if (JSON.stringify(route.query) !== JSON.stringify(nextQuery)) {
@@ -801,16 +807,47 @@ async function run(): Promise<void> {
           err instanceof HttpError ? recoveryActionText(err) : '检索失败，请稍后再试',
         )
     // 已有上次结果时保留旧数据并标 stale/partial（页面横幅提示刷新失败）；没有旧数据才清空
-    if (!(allSearchItems.value.length > 0 || browseItems.value.length > 0)) {
+    if (!cards.value.length) {
       payload.value = null
       browseItems.value = []
       browseTotal.value = 0
       browseUndated.value = 0
       elapsedMs.value = null
+    } else if (browseCategory.value && browseItems.value.length > 0) {
+      // 浏览模式保留旧页卡片时，分页显示的 page/pageSize 与 URL 也回到旧结果所属上下文；
+      // 失败请求的目标分页参数单独保存，供「重试」按原目标重发
+      failedBrowseTarget = { page: requestedPage, pageSize: requestedPageSize }
+      if (page.value !== browseLoadedPage || pageSize.value !== browseLoadedPageSize) {
+        page.value = browseLoadedPage
+        pageSize.value = browseLoadedPageSize
+        const restored = currentState()
+        appliedSignature = signatureOf(restored)
+        const nextQuery = queryOf(restored)
+        if (JSON.stringify(route.query) !== JSON.stringify(nextQuery)) {
+          void router.replace({ query: nextQuery })
+        }
+      }
     }
   } finally {
     if (latest.isCurrent(requestId)) loading.value = false
   }
+}
+
+/** 重试失败请求：浏览分页失败时按保存的目标 page/pageSize 重发，而不是停在旧结果上下文 */
+function retryRequest(): void {
+  const target = failedBrowseTarget
+  failedBrowseTarget = null
+  if (target && browseCategory.value) {
+    page.value = target.page
+    pageSize.value = target.pageSize
+    const state = currentState()
+    appliedSignature = signatureOf(state)
+    const nextQuery = queryOf(state)
+    if (JSON.stringify(route.query) !== JSON.stringify(nextQuery)) {
+      void router.replace({ query: nextQuery })
+    }
+  }
+  void run()
 }
 
 /**
@@ -859,6 +896,7 @@ function applyFromRoute(): void {
     // 手改 URL 造出倒置区间：不发请求（后端会返回空集，用户会以为真没数据），
     // 让状态行的「时间范围无效」提示接管。
     latest.next()
+    failedBrowseTarget = null
     loading.value = false
     error.value = ''
     forbiddenStatus.value = 0
@@ -1387,7 +1425,9 @@ async function loadIndustriesMeta(): Promise<void> {
       role="alert"
     >
       刷新失败，显示上次结果：{{ error }}
-      <el-button link type="primary" class="search__stale-retry" @click="run">重试</el-button>
+      <el-button link type="primary" class="search__stale-retry" @click="retryRequest"
+        >重试</el-button
+      >
     </p>
 
     <SkeletonList v-if="searchState === 'initialLoading'" :rows="5" />
@@ -1413,7 +1453,7 @@ async function loadIndustriesMeta(): Promise<void> {
       :description="error"
     >
       <template #action>
-        <el-button type="primary" @click="run">重试</el-button>
+        <el-button type="primary" @click="retryRequest">重试</el-button>
       </template>
     </EmptyState>
 

@@ -367,10 +367,12 @@ describe('WP5 Admin 取消、重试与写操作单飞/幂等', () => {
   it('加载带 AbortSignal，卸载时中止在途请求', async () => {
     let capturedSignal: AbortSignal | undefined
     const pending = deferred<typeof EMPTY_STATS>()
-    adminApi.getAdminStats.mockImplementationOnce((_days?: number, options?: { signal?: AbortSignal }) => {
-      capturedSignal = options?.signal
-      return pending.promise
-    })
+    adminApi.getAdminStats.mockImplementationOnce(
+      (_days?: number, options?: { signal?: AbortSignal }) => {
+        capturedSignal = options?.signal
+        return pending.promise
+      },
+    )
     const wrapper = await mountAdmin()
     expect(capturedSignal).toBeInstanceOf(AbortSignal)
     expect(capturedSignal?.aborted).toBe(false)
@@ -552,7 +554,8 @@ describe('WP5 复审修复：幂等重放临时密码与对账误报', () => {
     expect(notice.text()).toContain('临时密码只在首次返回')
     expect(notice.text()).toContain('重置密码')
     expect(wrapper.find('code.temp').exists()).toBe(false)
-    const firstKey = (adminApi.resetAdminPassword.mock.calls[0]?.[1] as { idempotencyKey?: string })?.idempotencyKey
+    const firstKey = (adminApi.resetAdminPassword.mock.calls[0]?.[1] as { idempotencyKey?: string })
+      ?.idempotencyKey
     expect(firstKey).toBeTruthy()
     // 按钮仍可用：再次重置生成新 key，可拿到新的临时密码
     expect(wrapper.find('.user-reset').attributes('disabled')).toBeUndefined()
@@ -563,7 +566,9 @@ describe('WP5 复审修复：幂等重放临时密码与对账误报', () => {
     })
     await wrapper.find('.user-reset').trigger('click')
     await flushPromises()
-    const secondKey = (adminApi.resetAdminPassword.mock.calls[1]?.[1] as { idempotencyKey?: string })?.idempotencyKey
+    const secondKey = (
+      adminApi.resetAdminPassword.mock.calls[1]?.[1] as { idempotencyKey?: string }
+    )?.idempotencyKey
     expect(secondKey).toBeTruthy()
     expect(secondKey).not.toBe(firstKey)
     expect(wrapper.find('code.temp').text()).toBe('New@Tmp1')
@@ -615,5 +620,110 @@ describe('WP5 复审修复：幂等重放临时密码与对账误报', () => {
     expect(wrapper.text()).toContain('账号列表刷新失败')
     expect(wrapper.text()).toContain('请手动刷新账号列表确认')
     expect(wrapper.text()).not.toContain('未在服务端生效')
+  })
+
+  it('创建账号幂等键绑定请求体：同参失败重试复用旧键，改参后生成新键', async () => {
+    adminApi.listAdminUsers.mockResolvedValue({ items: [], total: 0 })
+    adminApi.createAdminUser.mockRejectedValueOnce(new Error('网络中断'))
+    const wrapper = await mountAdmin()
+    await clickTab(wrapper, 2)
+    await wrapper
+      .findAll('button')
+      .find((node) => node.text() === '新增账号')!
+      .trigger('click')
+    const inputs = wrapper.findAll('.el-dialog input')
+    await inputs[0]!.setValue('alice')
+    await wrapper.findAll('.el-dialog .el-button--primary')[0]!.trigger('click')
+    await flushPromises()
+    expect(adminApi.createAdminUser).toHaveBeenCalledTimes(1)
+    const firstKey = (adminApi.createAdminUser.mock.calls[0]?.[1] as { idempotencyKey?: string })
+      ?.idempotencyKey
+    expect(firstKey).toBeTruthy()
+
+    // 参数未变的失败重试复用原幂等键（服务端可按同键重放）
+    adminApi.createAdminUser.mockRejectedValueOnce(new Error('仍失败'))
+    await wrapper.findAll('.el-dialog .el-button--primary')[0]!.trigger('click')
+    await flushPromises()
+    const secondKey = (adminApi.createAdminUser.mock.calls[1]?.[1] as { idempotencyKey?: string })
+      ?.idempotencyKey
+    expect(secondKey).toBe(firstKey)
+
+    // 修改用户名后是新操作，必须换新键，避免同键不同请求体 409
+    adminApi.createAdminUser.mockResolvedValueOnce({ ...SAMPLE_USER, id: 12, username: 'alice2' })
+    await inputs[0]!.setValue('alice2')
+    await wrapper.findAll('.el-dialog .el-button--primary')[0]!.trigger('click')
+    await flushPromises()
+    const thirdKey = (adminApi.createAdminUser.mock.calls[2]?.[1] as { idempotencyKey?: string })
+      ?.idempotencyKey
+    expect(thirdKey).toBeTruthy()
+    expect(thirdKey).not.toBe(firstKey)
+    expect(adminApi.createAdminUser.mock.calls[2]?.[0]).toEqual(
+      expect.objectContaining({ username: 'alice2' }),
+    )
+  })
+
+  it('并发启停站点时，被后发刷新取代的旧刷新不写「请手动刷新」提示', async () => {
+    const siteA = { ...SAMPLE_SITE, name: 'site_a' }
+    const siteB = { ...SAMPLE_SITE, name: 'site_b' }
+    const staleRefresh = deferred<(typeof SAMPLE_SITE)[]>()
+    const freshRefresh = deferred<(typeof SAMPLE_SITE)[]>()
+    adminApi.listAdminSites
+      .mockResolvedValueOnce([siteA, siteB])
+      .mockImplementationOnce(() => staleRefresh.promise)
+      .mockImplementationOnce(() => freshRefresh.promise)
+    adminApi.updateAdminSite.mockImplementation((name: string, patch: Record<string, unknown>) =>
+      Promise.resolve({ ...(name === 'site_a' ? siteA : siteB), ...patch }),
+    )
+    const wrapper = await mountAdmin()
+    await clickTab(wrapper, 1)
+    const toggles = wrapper.findAll('.site-toggle')
+    expect(toggles).toHaveLength(2)
+    await toggles[0]!.trigger('click')
+    await toggles[1]!.trigger('click')
+    await flushPromises()
+    expect(adminApi.listAdminSites).toHaveBeenCalledTimes(3)
+    freshRefresh.resolve([
+      { ...siteA, enabled: false },
+      { ...siteB, enabled: false },
+    ])
+    await flushPromises()
+    staleRefresh.resolve([siteA, siteB])
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('请手动刷新站点列表确认')
+    expect(wrapper.find('.notice--error').exists()).toBe(false)
+  })
+
+  it('并发更新账号时，被后发刷新取代的旧刷新不写「请手动刷新」提示', async () => {
+    const userA = { ...SAMPLE_USER, id: 5, username: 'user_a' }
+    const userB = { ...SAMPLE_USER, id: 6, username: 'user_b' }
+    const staleRefresh = deferred<{ items: (typeof SAMPLE_USER)[]; total: number }>()
+    const freshRefresh = deferred<{ items: (typeof SAMPLE_USER)[]; total: number }>()
+    adminApi.listAdminUsers
+      .mockResolvedValueOnce({ items: [userA, userB], total: 2 })
+      .mockImplementationOnce(() => staleRefresh.promise)
+      .mockImplementationOnce(() => freshRefresh.promise)
+    adminApi.updateAdminUser.mockImplementation((id: number, patch: Record<string, unknown>) =>
+      Promise.resolve({ ...(id === 5 ? userA : userB), ...patch }),
+    )
+    const wrapper = await mountAdmin()
+    await clickTab(wrapper, 2)
+    const toggles = wrapper.findAll('.user-toggle')
+    expect(toggles).toHaveLength(2)
+    await toggles[0]!.trigger('click')
+    await toggles[1]!.trigger('click')
+    await flushPromises()
+    expect(adminApi.listAdminUsers).toHaveBeenCalledTimes(3)
+    freshRefresh.resolve({
+      items: [
+        { ...userA, status: 'disabled' },
+        { ...userB, status: 'disabled' },
+      ],
+      total: 2,
+    })
+    await flushPromises()
+    staleRefresh.resolve({ items: [userA, userB], total: 2 })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('请手动刷新账号列表确认')
+    expect(wrapper.find('.notice--error').exists()).toBe(false)
   })
 })

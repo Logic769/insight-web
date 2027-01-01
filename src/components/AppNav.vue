@@ -74,8 +74,18 @@ let bellAlive = true
 let bellTimer: ReturnType<typeof setTimeout> | null = null
 /** 通知请求序号：全部已读/单条已读会推进版本，迟到的轮询响应不得把已读状态冲回去 */
 let notificationRequestId = 0
+/** 导航/会话代次：等待已读确认期间切页或换账号后，旧的点击不得再执行导航 */
+let navigationEpoch = 0
+let sessionEpoch = 0
 /** 通知请求中止器：切账号/隐藏/卸载时取消在途请求 */
 let notificationController: AbortController | null = null
+
+watch(
+  () => route.fullPath,
+  () => {
+    navigationEpoch += 1
+  },
+)
 
 function clearBellTimer(): void {
   if (bellTimer !== null) {
@@ -192,6 +202,7 @@ watch(
   () => user.value?.id ?? null,
   (nextUserId, previousUserId) => {
     if (nextUserId === previousUserId) return
+    sessionEpoch += 1
     notificationRequestId += 1
     notificationController?.abort()
     notificationController = null
@@ -205,6 +216,16 @@ watch(
 
 async function openNotification(item: NotificationItem): Promise<void> {
   if (pendingReadIds[item.id]) return
+  // 记录发起点击时的导航/会话代次：等待服务端确认期间用户切页、换账号或组件已卸载时，不执行旧导航
+  const startedNavigation = navigationEpoch
+  const startedSession = sessionEpoch
+  const startedFullPath = route.fullPath
+  const startedToken = auth.token
+  // 已读状态只受组件存活/会话切换影响；导航还要确认期间用户没有切页
+  const sessionCurrent = (): boolean =>
+    bellAlive && sessionEpoch === startedSession && auth.token === startedToken
+  const canNavigate = (): boolean =>
+    sessionCurrent() && navigationEpoch === startedNavigation && route.fullPath === startedFullPath
   if (!item.read) {
     // 服务端确认后才更新已读态与角标；失败保留未读，用户可再次点击重试
     pendingReadIds[item.id] = true
@@ -214,27 +235,30 @@ async function openNotification(item: NotificationItem): Promise<void> {
       if (updated && updated.read === false) {
         throw new Error('服务端未确认已读')
       }
-      notificationRequestId += 1
-      notificationController?.abort()
-      notificationController = null
-      bellLoading.value = false
-      const current = notifications.value.find((row) => row.id === item.id)
-      if (current && !current.read) {
-        current.read = true
-        current.read_at = updated?.read_at ?? current.read_at
-        unreadCount.value = Math.max(0, unreadCount.value - 1)
-      } else if (current) {
-        current.read = true
+      if (sessionCurrent()) {
+        notificationRequestId += 1
+        notificationController?.abort()
+        notificationController = null
+        bellLoading.value = false
+        const current = notifications.value.find((row) => row.id === item.id)
+        if (current && !current.read) {
+          current.read = true
+          current.read_at = updated?.read_at ?? current.read_at
+          unreadCount.value = Math.max(0, unreadCount.value - 1)
+        } else if (current) {
+          current.read = true
+        }
       }
     } catch (error) {
-      if (!isCanceledError(error)) {
+      if (sessionCurrent() && !isCanceledError(error)) {
         bellError.value = `标记已读失败：${safeErrorText(error, '请稍后重试')}`
       }
-      delete pendingReadIds[item.id]
       return
+    } finally {
+      delete pendingReadIds[item.id]
     }
-    delete pendingReadIds[item.id]
   }
+  if (!canNavigate()) return
   bellOpen.value = false
   await router.push({ name: 'article', params: { id: item.article_id } })
 }

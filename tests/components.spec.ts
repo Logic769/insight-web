@@ -569,6 +569,97 @@ describe('AppNav', () => {
     expect(wrapper.find('.nav__badge').exists()).toBe(false)
   })
 
+  it('等待已读确认期间用户切页：确认后不跳回旧通知，但仍更新本地已读态', async () => {
+    const item: NotificationItem = {
+      id: 10,
+      article_id: 'art-10',
+      kind: 'project_application',
+      title: '新增项目申报公告',
+      message: '关于组织申报的通知',
+      created_at: '2026-11-14T03:00:00Z',
+      read_at: null,
+      read: false,
+      url: null,
+      source: null,
+      category: null,
+      published_at: null,
+    }
+    notificationsApi.listNotifications.mockResolvedValue({ items: [item], total: 1, unread: 1 })
+    let resolveRead!: (value: NotificationItem) => void
+    notificationsApi.markNotificationRead.mockReturnValue(
+      new Promise((resolve) => {
+        resolveRead = resolve
+      }),
+    )
+    const { wrapper, router } = await mountWithRouter(AppNav)
+    await flushPromises()
+    await wrapper.find('.nav__bell-btn').trigger('click')
+    await flushPromises()
+    await wrapper.find('.nav__bell-item').trigger('click')
+    await flushPromises()
+    // 用户在已读请求返回前从侧栏切去个人中心
+    await router.push('/profile')
+    await flushPromises()
+    resolveRead({ ...item, read: true })
+    await flushPromises()
+    expect(router.currentRoute.value.name).toBe('profile')
+    expect(router.currentRoute.value.params.id).toBeUndefined()
+    expect(wrapper.find('.nav__badge').exists()).toBe(false)
+  })
+
+  it('等待已读确认期间切换会话：旧会话确认后不跳转也不污染新会话状态', async () => {
+    localStorage.setItem(
+      'insight-web.auth.user',
+      JSON.stringify({
+        id: 1,
+        username: 'alice',
+        display_name: 'Alice',
+        department: '',
+        role: 'user',
+        status: 'active',
+        must_change_password: false,
+        last_login_at: null,
+        created_at: '',
+        updated_at: '',
+        is_admin: false,
+      }),
+    )
+    localStorage.setItem('insight-web.auth.token', 'token-a')
+    const item: NotificationItem = {
+      id: 11,
+      article_id: 'art-11',
+      kind: 'project_application',
+      title: '新增项目申报公告',
+      message: '旧会话通知',
+      created_at: '2026-11-14T03:00:00Z',
+      read_at: null,
+      read: false,
+      url: null,
+      source: null,
+      category: null,
+      published_at: null,
+    }
+    notificationsApi.listNotifications.mockResolvedValue({ items: [item], total: 1, unread: 1 })
+    let resolveRead!: (value: NotificationItem) => void
+    notificationsApi.markNotificationRead.mockReturnValue(
+      new Promise((resolve) => {
+        resolveRead = resolve
+      }),
+    )
+    const { wrapper, router } = await mountWithRouter(AppNav)
+    await flushPromises()
+    await wrapper.find('.nav__bell-btn').trigger('click')
+    await flushPromises()
+    await wrapper.find('.nav__bell-item').trigger('click')
+    await flushPromises()
+    useAuthStore().clearSession()
+    await flushPromises()
+    resolveRead({ ...item, read: true })
+    await flushPromises()
+    expect(router.currentRoute.value.name).toBe('home')
+    expect(wrapper.find('.nav__badge').exists()).toBe(false)
+  })
+
   it('登出或切换账号后清空上一位用户的未读角标', async () => {
     const base: NotificationItem = {
       id: 1,

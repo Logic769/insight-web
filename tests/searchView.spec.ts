@@ -1220,3 +1220,105 @@ describe('WP5 检索词表块独立错误/重试与 stale 重试', () => {
     expect(wrapper.text()).not.toContain('刷新失败，显示上次结果')
   })
 })
+
+describe('SearchView 静态审查修复：浏览模式遵循 total_scope / has_more', () => {
+  it('精确总数、下界+更多页、旧服务缺失口径分别展示并传给分页器', async () => {
+    vi.mocked(listArticles).mockResolvedValueOnce({
+      items: [makeBrowseItem('x1')],
+      total: 25,
+      limit: 10,
+      offset: 0,
+      sort: 'published_desc',
+      undatedExcluded: 0,
+      totalScope: 'exact',
+      hasMore: false,
+    })
+    const exact = await mountAt('/search?category=industry_policy')
+    expect(exact.wrapper.find('.status').text()).toContain('共 25 篇文章')
+    expect(exact.wrapper.find('.pager__summary').text()).toContain('第 1 / 3 页')
+    expect(exact.wrapper.findComponent(AppPager).props('totalScope')).toBe('exact')
+    expect(exact.wrapper.findComponent(AppPager).props('hasMore')).toBe(false)
+    exact.wrapper.unmount()
+
+    vi.mocked(listArticles).mockResolvedValueOnce({
+      items: [makeBrowseItem('x2')],
+      total: 25,
+      limit: 10,
+      offset: 0,
+      sort: 'published_desc',
+      undatedExcluded: 0,
+      totalScope: 'lower_bound',
+      hasMore: true,
+    })
+    const lower = await mountAt('/search?category=industry_policy')
+    expect(lower.wrapper.find('.status').text()).toContain('至少 25 篇文章')
+    expect(lower.wrapper.find('.status').text()).not.toContain('总数未确认')
+    expect(lower.wrapper.find('.pager__summary').text()).toContain('第 1 / 4 页')
+    expect(lower.wrapper.findComponent(AppPager).props('totalScope')).toBe('lower_bound')
+    expect(lower.wrapper.findComponent(AppPager).props('hasMore')).toBe(true)
+    lower.wrapper.unmount()
+
+    vi.mocked(listArticles).mockResolvedValueOnce({
+      items: [makeBrowseItem('x3')],
+      total: 25,
+      limit: 10,
+      offset: 0,
+      sort: 'published_desc',
+      undatedExcluded: 0,
+    })
+    const legacy = await mountAt('/search?category=industry_policy')
+    expect(legacy.wrapper.find('.status').text()).toContain('至少 25 篇文章（总数未确认）')
+    expect(legacy.wrapper.find('.pager__summary').text()).toContain('第 1 / 3 页')
+    expect(legacy.wrapper.findComponent(AppPager).props('totalScope')).toBeUndefined()
+    legacy.wrapper.unmount()
+  })
+})
+
+describe('SearchView 静态审查修复：加载中再次提交 latest-wins', () => {
+  it('加载中回车提交新关键词：旧请求被取消，新查询与结果不被吞掉', async () => {
+    let resolveFirst: (value: ReturnType<typeof makePayload>) => void = () => {}
+    let firstSignal: AbortSignal | undefined
+    vi.mocked(searchArticles)
+      .mockImplementationOnce((_q, options) => {
+        firstSignal = options?.signal
+        return new Promise((resolve) => {
+          resolveFirst = resolve
+        })
+      })
+      .mockResolvedValueOnce(makePayload([makeItem('fresh')]))
+    const { wrapper, router } = await mountAt('/search')
+    const input = wrapper.find('#search-input')
+    const native = input.element as HTMLInputElement
+    await input.setValue('旧词')
+    const firstEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    })
+    native.dispatchEvent(firstEnter)
+    await settle()
+    expect(firstEnter.defaultPrevented).toBe(true)
+    expect(vi.mocked(searchArticles)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(searchArticles).mock.calls[0]?.[0]).toBe('旧词')
+    const submit = wrapper.find('.searchbox__submit')
+    expect(submit.attributes('disabled')).toBeUndefined()
+    expect(submit.attributes('aria-busy')).toBe('true')
+    expect(submit.text()).toContain('检索中')
+
+    await input.setValue('新词')
+    native.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+    )
+    await settle()
+    expect(firstSignal?.aborted).toBe(true)
+    expect(vi.mocked(searchArticles)).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(searchArticles).mock.calls[1]?.[0]).toBe('新词')
+    expect(router.currentRoute.value.query.q).toBe('新词')
+    expect(wrapper.text()).toContain('关于申报 fresh 的通知')
+
+    resolveFirst(makePayload([makeItem('stale')]))
+    await settle()
+    expect(wrapper.text()).not.toContain('关于申报 stale 的通知')
+    expect(router.currentRoute.value.query.q).toBe('新词')
+  })
+})

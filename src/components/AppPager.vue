@@ -127,4 +127,38 @@ function changeSize(value: number): void {
   color: var(--color-text-muted);
   font-size: var(--font-size-xs);
 }
+
+@media (max-width: 768px) {
+  .pager__summary {
+    width: 100%;
+    text-align: center;
+  }
+
+  .pager :deep(.el-pagination) {
+    flex-wrap: wrap;
+    justify-content: center;
+    column-gap: var(--space-1);
+    row-gap: var(--space-2);
+  }
+
+  .pager :deep(.el-pagination__total),
+  .pager :deep(.el-pagination__sizes) {
+    flex: 1 0 100%;
+    justify-content: center;
+    margin-right: 0;
+    margin-left: 0;
+  }
+
+  .pager :deep(.el-pager) {
+    flex-wrap: wrap;
+    justify-content: center;
+    max-width: 100%;
+  }
+
+  .pager :deep(.el-pager li),
+  .pager :deep(.btn-prev),
+  .pager :deep(.btn-next) {
+    min-width: 26px;
+  }
+}
 </style>

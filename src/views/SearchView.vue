@@ -47,7 +47,7 @@ import {
 import { isRangeInverted, isYmd, resolveRange, type TimeRange } from '@/utils/dateRange'
 import { isImeConfirming } from '@/utils/ime'
 import { highValueSummary, isHighValue, resolveValueScore, type ValueBand } from '@/utils/relevance'
-import { isMissingTotalScope, normalizeTotalScope } from '@/utils/pagination'
+import { isMissingTotalScope, normalizeTotalScope, type TotalScope } from '@/utils/pagination'
 
 interface CardItem {
   article_id: string
@@ -118,6 +118,8 @@ const payload = ref<SearchPayload | null>(null)
 const browseItems = ref<CardItem[]>([])
 const browseTotal = ref(0)
 const browseUndated = ref(0)
+const browseTotalScope = ref<TotalScope | undefined>(undefined)
+const browseHasMore = ref(false)
 const loading = ref(false)
 const error = ref('')
 const page = ref(1)
@@ -236,7 +238,12 @@ const totalCount = computed(() =>
 const loadedCount = computed(() =>
   browseCategory.value ? browseTotal.value : visibleSearchItems.value.length,
 )
-const totalPages = computed(() => Math.max(1, Math.ceil(loadedCount.value / pageSize.value)))
+const browseTotalIsLowerBound = computed(() => browseTotalScope.value !== 'exact')
+const effectiveTotalPages = computed(() => {
+  // 浏览模式的额外一页由 AppPager 依据 total-scope/has-more 自行追加，这里只给基础页数，避免双加
+  if (browseCategory.value) return Math.max(1, Math.ceil(browseTotal.value / pageSize.value))
+  return Math.max(1, Math.ceil(loadedCount.value / pageSize.value))
+})
 
 /** 已生效的筛选条件摘要，拼在状态行里，用户一眼能看出为什么条数变少了 */
 const filterSummary = computed(() => {
@@ -286,7 +293,11 @@ const keywordCandidatesTruncated = computed(
 )
 const totalScope = computed(() => normalizeTotalScope(payload.value?.total_scope))
 const totalScopeMissing = computed(() => isMissingTotalScope(payload.value?.total_scope))
-const isLowerBoundTotal = computed(() => totalScope.value !== 'exact' || isTruncated.value)
+const isLowerBoundTotal = computed(() =>
+  browseCategory.value
+    ? browseTotalIsLowerBound.value
+    : totalScope.value !== 'exact' || isTruncated.value,
+)
 const truncatedNoteText = computed(() => {
   if (!payload.value) return ''
   const notes: string[] = []
@@ -429,15 +440,13 @@ const statusText = computed(() => {
   if (browseCategory.value) {
     const undated =
       browseUndated.value > 0 ? '（另有 ' + browseUndated.value + ' 篇无发布时间未计入）' : ''
-    return (
-      '「' +
-      categoryName(browseCategory.value) +
-      '」共 ' +
-      browseTotal.value +
-      ' 篇文章' +
-      filterPart +
-      undated
-    )
+    const totalText =
+      browseTotalScope.value === 'exact'
+        ? '共 ' + browseTotal.value + ' 篇文章'
+        : isMissingTotalScope(browseTotalScope.value)
+          ? '至少 ' + browseTotal.value + ' 篇文章（总数未确认）'
+          : '至少 ' + browseTotal.value + ' 篇文章'
+    return '「' + categoryName(browseCategory.value) + '」' + totalText + filterPart + undated
   }
   return '输入关键词开始检索，或从左侧选一个大类浏览该类全部文章。'
 })
@@ -496,6 +505,21 @@ function onInputKeydown(evt: Event | KeyboardEvent): void {
     return
   }
   if (event.isComposing) return
+  if (event.key === 'Enter') {
+    // 有高亮建议时沿用「回车选中建议」；否则直接提交当前输入。
+    // 不再依赖表单隐式提交：加载中提交按钮不禁用，回车始终能触发 latest-wins 新检索。
+    if (suggestOpen.value && suggestIndex.value >= 0) {
+      const picked = suggestions.value[suggestIndex.value]
+      if (picked) {
+        event.preventDefault()
+        pickSuggestion(picked)
+        return
+      }
+    }
+    event.preventDefault()
+    submit()
+    return
+  }
   const list = suggestions.value
   if (!list.length) return
   if (event.key === 'ArrowDown') {
@@ -513,9 +537,6 @@ function onInputKeydown(evt: Event | KeyboardEvent): void {
   } else if (event.key === 'Escape') {
     suggestOpen.value = false
     suggestIndex.value = -1
-  } else if (event.key === 'Enter' && suggestOpen.value && suggestIndex.value >= 0) {
-    event.preventDefault()
-    pickSuggestion(list[suggestIndex.value])
   }
 }
 
@@ -698,6 +719,8 @@ async function run(): Promise<void> {
     browseItems.value = []
     browseTotal.value = 0
     browseUndated.value = 0
+    browseTotalScope.value = undefined
+    browseHasMore.value = false
     return
   }
   const scope = searchScopeKey.value
@@ -736,6 +759,8 @@ async function run(): Promise<void> {
       browseItems.value = []
       browseTotal.value = 0
       browseUndated.value = 0
+      browseTotalScope.value = undefined
+      browseHasMore.value = false
     } else if (browseCategory.value) {
       const result = await listArticles({
         category: browseCategory.value,
@@ -768,12 +793,16 @@ async function run(): Promise<void> {
       }))
       browseTotal.value = result.total
       browseUndated.value = result.undatedExcluded
+      browseTotalScope.value = result.totalScope
+      browseHasMore.value = result.hasMore === true
       browseLoadedPage = requestedPage
       browseLoadedPageSize = requestedPageSize
       payload.value = null
       elapsedMs.value = null
       // 服务端分页：总数只有拿到结果才知道，越界时回到最后一页重取（与分类页同礼）
-      const lastPage = Math.max(1, Math.ceil(result.total / requestedPageSize))
+      const lastPage =
+        Math.max(1, Math.ceil(result.total / requestedPageSize)) +
+        (result.totalScope !== 'exact' && result.hasMore ? 1 : 0)
       if (requestedPage > lastPage) {
         page.value = lastPage
         const nextQuery = queryOf(currentState())
@@ -793,6 +822,8 @@ async function run(): Promise<void> {
       browseItems.value = []
       browseTotal.value = 0
       browseUndated.value = 0
+      browseTotalScope.value = undefined
+      browseHasMore.value = false
     }
   } catch (err) {
     if (!latest.isCurrent(requestId)) return
@@ -812,6 +843,8 @@ async function run(): Promise<void> {
       browseItems.value = []
       browseTotal.value = 0
       browseUndated.value = 0
+      browseTotalScope.value = undefined
+      browseHasMore.value = false
       elapsedMs.value = null
     } else if (browseCategory.value && browseItems.value.length > 0) {
       // 浏览模式保留旧页卡片时，分页显示的 page/pageSize 与 URL 也回到旧结果所属上下文；
@@ -905,6 +938,8 @@ function applyFromRoute(): void {
     browseItems.value = []
     browseTotal.value = 0
     browseUndated.value = 0
+    browseTotalScope.value = undefined
+    browseHasMore.value = false
     return
   }
   void run()
@@ -1059,6 +1094,8 @@ function clear(): void {
   browseItems.value = []
   browseTotal.value = 0
   browseUndated.value = 0
+  browseTotalScope.value = undefined
+  browseHasMore.value = false
   error.value = ''
   categoryHint.value = ''
   // high 依赖关键词，清空关键词后必须一并清掉；否则落到浏览模式会出现「勾选且禁用」的自相矛盾状态
@@ -1212,7 +1249,15 @@ async function loadIndustriesMeta(): Promise<void> {
           </li>
         </ul>
       </div>
-      <el-button type="primary" native-type="submit" :loading="loading">检索</el-button>
+      <el-button
+        type="primary"
+        native-type="submit"
+        class="searchbox__submit"
+        :class="{ 'is-loading': loading }"
+        :aria-busy="loading"
+      >
+        {{ loading ? '检索中…' : '检索' }}
+      </el-button>
       <el-button v-if="submitted" @click="clear">清除</el-button>
     </form>
 
@@ -1425,9 +1470,9 @@ async function loadIndustriesMeta(): Promise<void> {
       role="alert"
     >
       刷新失败，显示上次结果：{{ error }}
-      <el-button link type="primary" class="search__stale-retry" @click="retryRequest"
-        >重试</el-button
-      >
+      <el-button link type="primary" class="search__stale-retry" @click="retryRequest">
+        重试
+      </el-button>
     </p>
 
     <SkeletonList v-if="searchState === 'initialLoading'" :rows="5" />
@@ -1499,11 +1544,12 @@ async function loadIndustriesMeta(): Promise<void> {
 
       <AppPager
         :page="page"
-        :total-pages="totalPages"
+        :total-pages="effectiveTotalPages"
         :page-size="pageSize"
         :page-size-options="PAGE_SIZE_OPTIONS"
         :total="loadedCount"
-        total-scope="exact"
+        :total-scope="browseCategory ? browseTotalScope : 'exact'"
+        :has-more="browseCategory ? browseHasMore : false"
         @update:page="changePage"
         @update:page-size="changePageSize"
       />

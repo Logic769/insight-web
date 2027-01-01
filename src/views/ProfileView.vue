@@ -55,14 +55,33 @@ const { isNarrow } = useNarrowViewport()
 type TabKey = 'favorites' | 'history' | 'settings' | 'password'
 const TAB_KEYS: TabKey[] = ['favorites', 'history', 'settings', 'password']
 
-function initialTab(): TabKey {
-  const raw = route.query.tab
-  return typeof raw === 'string' && (TAB_KEYS as string[]).includes(raw)
+function tabFromQuery(raw: unknown): TabKey {
+  return typeof raw === 'string' && (TAB_KEYS as readonly string[]).includes(raw)
     ? (raw as TabKey)
     : 'favorites'
 }
 
-const activeTab = ref<TabKey>(initialTab())
+const activeTab = ref<TabKey>(tabFromQuery(route.query.tab))
+
+// URL 上的 tab 是唯一真相：前进/后退或外部改 query 时同步到当前页签；
+// 非法值回退默认页签并规范化 URL，保留其它 query 参数
+watch(
+  () => route.query.tab,
+  (raw) => {
+    const next = tabFromQuery(raw)
+    if (next !== activeTab.value) activeTab.value = next
+    if (raw !== undefined && next !== raw) {
+      void router.replace({ query: { ...route.query, tab: next } })
+    }
+  },
+  { immediate: true },
+)
+
+// 点击页签时回写 URL（保留其它 query），不产生重复导航
+watch(activeTab, (tab) => {
+  if (route.query.tab === tab) return
+  void router.replace({ query: { ...route.query, tab } })
+})
 
 // ── 收藏 / 历史列表状态 ────────────────────────────────
 const FAVORITE_REMOVE_CONCURRENCY = 4
@@ -159,10 +178,7 @@ function flash(message: string): void {
 }
 
 function describeError(error: unknown): string {
-  return safeErrorText(
-    error,
-    error instanceof HttpError ? recoveryActionText(error) : '请求失败',
-  )
+  return safeErrorText(error, error instanceof HttpError ? recoveryActionText(error) : '请求失败')
 }
 
 function goLogin(): void {
@@ -794,7 +810,7 @@ const preferencesSaving = ref(false)
 let preferencesDirty = false
 /** 请求序号：慢 GET 在保存之后返回时不能把表单恢复成旧值 */
 let preferencesRequestId = 0
-let preferencesLoaded = false
+const preferencesLoaded = ref(false)
 
 function applyPreferences(payload: ApiPreferences): void {
   preferences.value = {
@@ -807,7 +823,7 @@ function applyPreferences(payload: ApiPreferences): void {
 async function loadPreferences(): Promise<void> {
   // 首次加载成功前（含失败后）每次进入设置都重试；成功后同一会话不重复拉取，
   // 免得切走再切回把用户未保存的勾选冲掉
-  if (preferencesLoaded) return
+  if (preferencesLoaded.value) return
   const requestId = ++preferencesRequestId
   preferencesLoading.value = true
   preferencesError.value = ''
@@ -815,7 +831,7 @@ async function loadPreferences(): Promise<void> {
     const payload = await getPreferences()
     if (requestId !== preferencesRequestId) return
     if (!preferencesDirty) applyPreferences(payload)
-    preferencesLoaded = true
+    preferencesLoaded.value = true
   } catch (error) {
     if (requestId === preferencesRequestId) {
       preferencesError.value = `读取设置失败：${describeError(error)}`
@@ -843,6 +859,8 @@ watch(
 
 async function savePreferences(): Promise<void> {
   if (preferencesSaving.value) return
+  // 未成功读取服务端偏好前禁止保存，避免用默认值覆盖服务端设置
+  if (!preferencesLoaded.value) return
   const digest = (preferences.value.notifyTime ?? '').trim()
   if (!digest) {
     flash('保存失败：请选择推送时间')
@@ -859,7 +877,7 @@ async function savePreferences(): Promise<void> {
     preferencesRequestId += 1
     preferencesLoading.value = false
     preferencesDirty = false
-    preferencesLoaded = true
+    preferencesLoaded.value = true
     applyPreferences(saved)
     flash('设置已保存，已即时生效')
   } catch (error) {
@@ -1256,8 +1274,14 @@ const TABS: { key: TabKey; label: string }[] = [
       >
         重试读取设置
       </el-button>
+      <p v-if="industriesError" class="settings__hint" role="alert">
+        {{ industriesError }}
+        <el-button link type="primary" class="retry-industries" @click="loadIndustries">
+          重试
+        </el-button>
+      </p>
       <el-skeleton v-if="preferencesLoading" :rows="3" animated />
-      <template v-else>
+      <template v-else-if="preferencesLoaded">
         <el-card shadow="never" class="settings__group">
           <template #header><span class="settings__legend">关注领域</span></template>
           <el-checkbox-group
@@ -1269,13 +1293,9 @@ const TABS: { key: TabKey; label: string }[] = [
               {{ item.name }}
             </el-checkbox>
           </el-checkbox-group>
-          <p v-if="industriesError" class="settings__hint" role="alert">
-            {{ industriesError }}
-            <el-button link type="primary" class="retry-industries" @click="loadIndustries">
-              重试
-            </el-button>
+          <p v-if="!industriesError && !industryOptions.length" class="settings__hint">
+            暂无可选行业
           </p>
-          <p v-else-if="!industryOptions.length" class="settings__hint">暂无可选行业</p>
         </el-card>
 
         <el-card shadow="never" class="settings__group">
@@ -1301,7 +1321,12 @@ const TABS: { key: TabKey; label: string }[] = [
           </el-form>
         </el-card>
 
-        <el-button type="primary" :loading="preferencesSaving" @click="savePreferences">
+        <el-button
+          type="primary"
+          :loading="preferencesSaving"
+          :disabled="preferencesSaving || !preferencesLoaded"
+          @click="savePreferences"
+        >
           {{ preferencesSaving ? '保存中…' : '保存设置' }}
         </el-button>
       </template>
@@ -1491,8 +1516,20 @@ const TABS: { key: TabKey; label: string }[] = [
 
 .panel__toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-3);
+}
+
+.panel__toolbar :deep(.el-checkbox) {
+  height: auto;
+  align-items: flex-start;
+  white-space: normal;
+}
+
+.panel__toolbar :deep(.el-checkbox__label) {
+  white-space: normal;
+  line-height: 1.5;
 }
 
 .panel__hint {
@@ -1844,6 +1881,14 @@ const TABS: { key: TabKey; label: string }[] = [
     gap: var(--space-2);
   }
 
+  .panel__toolbar {
+    align-items: flex-start;
+  }
+
+  .panel__toolbar .confirm-text {
+    flex: 1 1 100%;
+  }
+
   .form {
     max-width: 100%;
   }
@@ -1863,6 +1908,21 @@ const TABS: { key: TabKey; label: string }[] = [
 @media (max-width: 480px) {
   .profile {
     padding: var(--space-2);
+  }
+
+  .panel__toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .panel__toolbar :deep(.el-button),
+  .list__item :deep(.el-button) {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .panel__toolbar :deep(.el-checkbox) {
+    width: 100%;
   }
 
   .profile__fields :deep(.el-descriptions__label) {

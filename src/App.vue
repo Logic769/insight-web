@@ -10,10 +10,18 @@ const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 
+// 401 清会话到跳转登录页之间保持原外壳，避免 RouterView 在 v-if/v-else 分支间重挂载再发业务请求。
+const authRedirecting = ref(false)
 // 登录页不显示侧边栏与顶部导航（也不显示账户名）。
 // 初始导航完成前 route.name 还是 undefined，此时若先渲染 AppNav，
 // 会在登录页触发一次无 token 的 /v1/notifications 轮询并留下 401 控制台错误。
-const showNav = computed(() => route.name !== undefined && route.meta.hideNav !== true)
+// 公开的 /403 页在未登录时也不挂载 AppNav：导航挂载后依赖会话轮询通知，匿名请求会触发 401。
+const showNav = computed(
+  () =>
+    route.name !== undefined &&
+    route.meta.hideNav !== true &&
+    (auth.isLoggedIn || authRedirecting.value),
+)
 
 // 全局请求进度条：并发请求用计数汇总，归零才收起（规范 2.2.1「接口请求 loading 自动显示」）
 const pending = ref(0)
@@ -26,9 +34,14 @@ function handleUnauthorized(event: Event): void {
   const detail = (event as CustomEvent<{ token?: string } | undefined>).detail
   // 只作废发出该请求的会话：旧 token 的迟到 401 不能踢掉后来登录的新会话
   if (detail && typeof detail.token === 'string' && detail.token !== auth.token) return
+  authRedirecting.value = true
   auth.clearSession()
   if (route.name !== 'login') {
-    void router.replace({ name: 'login', query: { redirect: route.fullPath } })
+    void router.replace({ name: 'login', query: { redirect: route.fullPath } }).finally(() => {
+      authRedirecting.value = false
+    })
+  } else {
+    authRedirecting.value = false
   }
 }
 

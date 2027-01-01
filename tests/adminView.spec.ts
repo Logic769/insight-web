@@ -727,3 +727,133 @@ describe('WP5 复审修复：幂等重放临时密码与对账误报', () => {
     expect(wrapper.find('.notice--error').exists()).toBe(false)
   })
 })
+
+describe('AdminView 静态审查修复：图表 resize、reduced-motion、角色回滚与临时密码', () => {
+  it('图表监听容器 ResizeObserver 与窗口 resize，切走/卸载时释放', async () => {
+    const originalRO = globalThis.ResizeObserver
+    const instances: Array<{
+      observe: ReturnType<typeof vi.fn>
+      disconnect: ReturnType<typeof vi.fn>
+      trigger: () => void
+    }> = []
+    class FakeResizeObserver {
+      observe = vi.fn()
+      unobserve = vi.fn()
+      disconnect = vi.fn()
+      constructor(callback: ResizeObserverCallback) {
+        instances.push({
+          observe: this.observe,
+          disconnect: this.disconnect,
+          trigger: () => callback([], this as unknown as ResizeObserver),
+        })
+      }
+    }
+    globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver
+    try {
+      chart.setOption.mockClear()
+      chart.resize.mockClear()
+      chart.dispose.mockClear()
+      const chartObservers = () =>
+        instances.filter((item) =>
+          item.observe.mock.calls.some((call) =>
+            (call[0] as HTMLElement | undefined)?.classList?.contains('chart'),
+          ),
+        )
+      const wrapper = await mountAdmin()
+      expect(chartObservers()).toHaveLength(1)
+      const firstObserver = chartObservers()[0]!
+      expect(firstObserver.observe).toHaveBeenCalledTimes(3)
+      firstObserver.trigger()
+      expect(chart.resize).toHaveBeenCalledTimes(3)
+      chart.resize.mockClear()
+      window.dispatchEvent(new Event('resize'))
+      expect(chart.resize).toHaveBeenCalledTimes(3)
+
+      await clickTab(wrapper, 1)
+      expect(firstObserver.disconnect).toHaveBeenCalled()
+      expect(chart.dispose).toHaveBeenCalled()
+      // 切回统计 Tab 重新建立图表与观察
+      await clickTab(wrapper, 0)
+      expect(chartObservers().length).toBeGreaterThan(1)
+      const latestObserver = chartObservers().at(-1)!
+      wrapper.unmount()
+      expect(latestObserver.disconnect).toHaveBeenCalled()
+    } finally {
+      globalThis.ResizeObserver = originalRO
+    }
+  })
+
+  it('prefers-reduced-motion 时关闭 ECharts 动画与仪表盘数值动画', async () => {
+    const originalMatchMedia = window.matchMedia
+    window.matchMedia = ((query: string) => ({
+      ...originalMatchMedia(query),
+      matches: query.includes('prefers-reduced-motion'),
+    })) as typeof window.matchMedia
+    try {
+      chart.setOption.mockClear()
+      const wrapper = await mountAdmin()
+      const options = chart.setOption.mock.calls.map(
+        (call) => call[0] as { animation?: boolean; series?: Array<Record<string, unknown>> },
+      )
+      expect(options.length).toBeGreaterThanOrEqual(3)
+      expect(options.every((option) => option.animation === false)).toBe(true)
+      const gauge = options.find((option) => option.series?.[0]?.type === 'gauge')
+      expect(gauge).toBeTruthy()
+      const detail = gauge!.series![0]!.detail as { valueAnimation?: boolean }
+      expect(detail.valueAnimation).toBe(false)
+      wrapper.unmount()
+    } finally {
+      window.matchMedia = originalMatchMedia
+    }
+  })
+
+  it('角色下拉 PATCH 失败后回显服务端原角色', async () => {
+    adminApi.listAdminUsers.mockResolvedValue({ items: [SAMPLE_USER], total: 1 })
+    const pending = deferred<typeof SAMPLE_USER>()
+    adminApi.updateAdminUser.mockReturnValueOnce(pending.promise)
+    const wrapper = await mountAdmin()
+    await clickTab(wrapper, 2)
+    const roleSelect = wrapper
+      .findAllComponents({ name: 'ElSelect' })
+      .find((select) => select.props('modelValue') === 'user')
+    expect(roleSelect).toBeTruthy()
+    roleSelect!.vm.$emit('change', 'admin')
+    await wrapper.vm.$nextTick()
+    // 提交期间乐观展示新角色
+    expect(roleSelect!.props('modelValue')).toBe('admin')
+    pending.reject(new Error('角色更新失败'))
+    await flushPromises()
+    expect(roleSelect!.props('modelValue')).toBe('user')
+    expect(wrapper.text()).toContain('角色更新失败')
+  })
+
+  it('临时密码可手动隐藏，切走 Tab 后再回来不会继续显示', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    try {
+      adminApi.listAdminUsers.mockResolvedValue({ items: [SAMPLE_USER], total: 1 })
+      adminApi.resetAdminPassword.mockResolvedValue({
+        temporary_password: 'NewPass2!',
+        temporary_password_redacted: false,
+        replayed: false,
+      })
+      const wrapper = await mountAdmin()
+      await clickTab(wrapper, 2)
+      await wrapper.find('.user-reset').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('.temp').text()).toBe('NewPass2!')
+
+      await wrapper.find('.temp-password-dismiss').trigger('click')
+      expect(wrapper.find('.temp').exists()).toBe(false)
+
+      await wrapper.find('.user-reset').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('.temp').text()).toBe('NewPass2!')
+      await clickTab(wrapper, 1)
+      await clickTab(wrapper, 2)
+      expect(wrapper.find('.temp').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('NewPass2!')
+    } finally {
+      confirmSpy.mockRestore()
+    }
+  })
+})

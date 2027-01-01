@@ -40,13 +40,18 @@ function makeRouter(): Router {
       { path: '/profile', name: 'profile', component: Blank },
       { path: '/article/:id', name: 'article', component: Blank },
       { path: '/login', name: 'login', component: Blank },
+      { path: '/403', name: 'forbidden', component: Blank, meta: { public: true } },
     ],
   })
 }
 
-async function mountWithRouter(component: unknown, props: Record<string, unknown> = {}) {
+async function mountWithRouter(
+  component: unknown,
+  props: Record<string, unknown> = {},
+  initialPath = '/',
+) {
   const router = makeRouter()
-  await router.push('/')
+  await router.push(initialPath)
   await router.isReady()
   const pinia = createPinia()
   setActivePinia(pinia)
@@ -60,6 +65,24 @@ async function mountWithRouter(component: unknown, props: Record<string, unknown
 beforeEach(() => {
   setActivePinia(createPinia())
   vi.clearAllMocks()
+  // AppNav 只在有登录会话时轮询通知；默认给已登录夹具，无登录场景在用例内显式清理
+  localStorage.setItem('insight-web.auth.token', 'test-token')
+  localStorage.setItem(
+    'insight-web.auth.user',
+    JSON.stringify({
+      id: 1,
+      username: 'tester',
+      display_name: '测试用户',
+      department: '',
+      role: 'user',
+      status: 'active',
+      must_change_password: false,
+      last_login_at: null,
+      created_at: '',
+      updated_at: '',
+      is_admin: false,
+    }),
+  )
   notificationsApi.listNotifications.mockResolvedValue({ items: [], total: 0, unread: 0 })
   notificationsApi.markAllNotificationsRead.mockResolvedValue(0)
 })
@@ -300,6 +323,18 @@ describe('App shell 无障碍', () => {
     expect(document.activeElement).toBe(main.element)
     wrapper.unmount()
   })
+
+  it('未登录访问公开 /403：不挂载 AppNav、不请求通知、不跳登录页', async () => {
+    localStorage.clear()
+    const { wrapper, router } = await mountWithRouter(App, {}, '/403')
+    await flushPromises()
+    expect(router.currentRoute.value.name).toBe('forbidden')
+    expect(wrapper.find('.shell').exists()).toBe(false)
+    expect(wrapper.find('.side').exists()).toBe(false)
+    expect(wrapper.find('main#main-content').exists()).toBe(true)
+    expect(notificationsApi.listNotifications).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
 })
 
 describe('AppNav', () => {
@@ -309,6 +344,45 @@ describe('AppNav', () => {
     expect(wrapper.find('.shell').classes()).not.toContain('shell--collapsed')
     await wrapper.find('.side__toggle').trigger('click')
     expect(wrapper.find('.shell').classes()).toContain('shell--collapsed')
+  })
+
+  it('无 token 时 AppNav 不启动通知轮询，点击铃铛也不发请求', async () => {
+    localStorage.clear()
+    const { wrapper } = await mountWithRouter(AppNav)
+    await flushPromises()
+    expect(notificationsApi.listNotifications).not.toHaveBeenCalled()
+    await wrapper.find('.nav__bell-btn').trigger('click')
+    await flushPromises()
+    expect(notificationsApi.listNotifications).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('用户菜单触发按钮与通知面板具备 ARIA 关联，不再用 role=menu 伪装 span', async () => {
+    const { wrapper } = await mountWithRouter(AppNav)
+    await flushPromises()
+    const bell = wrapper.find('.nav__bell-btn')
+    expect(bell.attributes('aria-haspopup')).toBe('dialog')
+    expect(bell.attributes('aria-controls')).toBe('nav-bell-panel')
+    await bell.trigger('click')
+    await flushPromises()
+    const panel = wrapper.find('#nav-bell-panel')
+    expect(panel.exists()).toBe(true)
+    expect(panel.attributes('role')).toBe('dialog')
+
+    const avatar = wrapper.find('.nav__avatar-btn')
+    expect(avatar.element.tagName).toBe('BUTTON')
+    expect(avatar.attributes('role')).not.toBe('menu')
+    expect(avatar.attributes('aria-haspopup')).toBe('menu')
+    expect(avatar.attributes('aria-expanded')).toBe('false')
+    await avatar.trigger('click')
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await flushPromises()
+    expect(wrapper.find('.nav__menu-item').exists()).toBe(true)
+    const controls = avatar.attributes('aria-controls')
+    expect(controls).toBeTruthy()
+    expect(wrapper.find(`#${controls}`).exists()).toBe(true)
+    wrapper.unmount()
   })
 
   it('侧边导航是 nav landmark，链接可用 Tab 聚焦', async () => {
@@ -327,6 +401,8 @@ describe('AppNav', () => {
   })
 
   it('用户菜单可展开，退出登录跳转登录页', async () => {
+    // 本用例只验证菜单命令与跳转，避免触发真实 logout 网络请求
+    localStorage.removeItem('insight-web.auth.token')
     const { wrapper, router } = await mountWithRouter(AppNav)
     await wrapper.find('.nav__avatar-btn').trigger('click')
     const items = wrapper.findAll('.nav__menu-item')

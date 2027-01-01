@@ -79,6 +79,8 @@ let navigationEpoch = 0
 let sessionEpoch = 0
 /** 通知请求中止器：切账号/隐藏/卸载时取消在途请求 */
 let notificationController: AbortController | null = null
+/** 用户菜单展开态：供触发按钮 aria-expanded 使用 */
+const userMenuOpen = ref(false)
 
 watch(
   () => route.fullPath,
@@ -97,7 +99,7 @@ function clearBellTimer(): void {
 /** 有界调度下一次通知轮询：默认 60s，遇 429/503 Retry-After 按服务端等待（上限 30 分钟） */
 function scheduleBellPoll(delayMs?: number): void {
   clearBellTimer()
-  if (!bellAlive) return
+  if (!bellAlive || !auth.isLoggedIn) return
   const serverWait = bellRetryNotBefore - Date.now()
   const requestedDelay = delayMs ?? BELL_DEFAULT_INTERVAL_MS
   // 已有更晚的 Retry-After 时不因后续更短等待而提前轮询
@@ -105,7 +107,7 @@ function scheduleBellPoll(delayMs?: number): void {
   const bounded = Math.max(1000, Math.min(rawDelay, RETRY_AFTER_MAX_MS))
   bellTimer = setTimeout(() => {
     bellTimer = null
-    if (!bellAlive) return
+    if (!bellAlive || !auth.isLoggedIn) return
     if (Date.now() < bellRetryNotBefore) {
       scheduleBellPoll()
       return
@@ -121,6 +123,16 @@ function scheduleBellPoll(delayMs?: number): void {
 }
 
 async function loadNotifications(silent = false): Promise<void> {
+  if (!auth.isLoggedIn) {
+    notificationRequestId += 1
+    notificationController?.abort()
+    notificationController = null
+    bellLoading.value = false
+    notifications.value = []
+    unreadCount.value = 0
+    bellError.value = ''
+    return
+  }
   const requestId = ++notificationRequestId
   notificationController?.abort()
   const controller = new AbortController()
@@ -151,7 +163,7 @@ async function loadNotifications(silent = false): Promise<void> {
 
 function toggleBell(): void {
   bellOpen.value = !bellOpen.value
-  if (bellOpen.value) void loadNotifications()
+  if (bellOpen.value && auth.isLoggedIn) void loadNotifications()
 }
 
 function onDocumentPointerDown(event: MouseEvent): void {
@@ -170,6 +182,7 @@ function onDocumentKeydown(event: KeyboardEvent): void {
 
 function onVisibilityChange(): void {
   if (document.visibilityState === 'visible') {
+    if (!auth.isLoggedIn) return
     // 仍处于服务端 Retry-After 等待期时，回前台也不提前发请求，只重排剩余等待
     if (Date.now() < bellRetryNotBefore) {
       scheduleBellPoll()
@@ -189,9 +202,11 @@ function onVisibilityChange(): void {
 
 onMounted(() => {
   bellAlive = true
-  void loadNotifications(true).finally(() => {
-    if (bellAlive) scheduleBellPoll()
-  })
+  if (auth.isLoggedIn) {
+    void loadNotifications(true).finally(() => {
+      if (bellAlive) scheduleBellPoll()
+    })
+  }
   document.addEventListener('mousedown', onDocumentPointerDown)
   document.addEventListener('keydown', onDocumentKeydown)
   document.addEventListener('visibilitychange', onVisibilityChange)
@@ -210,7 +225,7 @@ watch(
     bellOpen.value = false
     notifications.value = []
     unreadCount.value = 0
-    if (nextUserId !== null) void loadNotifications(true)
+    if (nextUserId !== null && auth.isLoggedIn) void loadNotifications(true)
   },
 )
 
@@ -287,6 +302,7 @@ async function readAllNotifications(): Promise<void> {
 
 function retryNotifications(): void {
   bellError.value = ''
+  if (!auth.isLoggedIn) return
   void loadNotifications().finally(() => {
     if (bellAlive) scheduleBellPoll()
   })
@@ -470,14 +486,24 @@ onBeforeUnmount(() => {
               :icon="Bell"
               aria-label="消息通知"
               aria-haspopup="dialog"
+              aria-controls="nav-bell-panel"
               :aria-expanded="bellOpen"
               @click="toggleBell"
             />
-            <span v-if="unreadCount > 0" class="nav__badge" aria-label="未读消息数">{{
-              unreadCount
-            }}</span>
+            <span
+              v-if="unreadCount > 0"
+              class="nav__badge"
+              :aria-label="`未读消息 ${unreadCount} 条`"
+              >{{ unreadCount }}</span
+            >
 
-            <div v-if="bellOpen" class="nav__bell-panel" role="dialog" aria-label="消息通知">
+            <div
+              v-if="bellOpen"
+              id="nav-bell-panel"
+              class="nav__bell-panel"
+              role="dialog"
+              aria-label="消息通知"
+            >
               <div class="nav__bell-head">
                 <strong>消息通知</strong>
                 <el-button
@@ -518,12 +544,22 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <el-dropdown trigger="click" :teleported="false" @command="handleUserCommand">
-            <span class="nav__avatar-btn" role="menu">
+          <el-dropdown
+            trigger="click"
+            :teleported="false"
+            @visible-change="userMenuOpen = $event"
+            @command="handleUserCommand"
+          >
+            <button
+              type="button"
+              class="nav__avatar-btn"
+              aria-haspopup="menu"
+              :aria-expanded="userMenuOpen"
+            >
               <el-avatar :size="28" class="nav__avatar">{{ avatarText }}</el-avatar>
               <span class="nav__name">{{ displayName }}</span>
               <el-icon class="nav__caret"><ArrowDown /></el-icon>
-            </span>
+            </button>
             <template #dropdown>
               <el-dropdown-menu>
                 <el-dropdown-item command="profile" class="nav__menu-item">
@@ -702,6 +738,7 @@ onBeforeUnmount(() => {
   line-height: 16px;
   text-align: center;
   white-space: nowrap;
+  pointer-events: none;
 }
 
 .nav__bell-panel {
@@ -801,8 +838,11 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: var(--space-2);
   padding: var(--space-1) var(--space-2);
+  border: 0;
   border-radius: var(--radius-base);
+  background: transparent;
   color: var(--color-text);
+  font-family: inherit;
   font-size: var(--font-size-sm);
   cursor: pointer;
   transition: background var(--duration-base) var(--ease-out);
@@ -810,6 +850,11 @@ onBeforeUnmount(() => {
 
 .nav__avatar-btn:hover {
   background: var(--color-bg-hover);
+}
+
+.nav__avatar-btn:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
 }
 
 .nav__avatar {

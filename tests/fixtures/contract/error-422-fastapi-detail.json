@@ -4,12 +4,18 @@
   "body": {
     "detail": [
       {
-        "loc": ["query", "q"],
+        "loc": [
+          "query",
+          "q"
+        ],
         "msg": "field required",
         "type": "missing"
       },
       {
-        "loc": ["body", "limit"],
+        "loc": [
+          "body",
+          "limit"
+        ],
         "msg": "ensure this value is greater than 0",
         "type": "value_error"
       }

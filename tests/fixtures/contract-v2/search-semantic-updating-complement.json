@@ -5,7 +5,9 @@
     "query": "企业补贴申报",
     "mode": "semantic",
     "matched_tags": [],
-    "terms": ["企业补贴申报"],
+    "terms": [
+      "企业补贴申报"
+    ],
     "sort": "relevance",
     "total": 2,
     "count": 2,
@@ -61,7 +63,9 @@
               "title_hits": 2,
               "body_hits": 5,
               "matched_tags": [],
-              "matched_terms": ["企业补贴申报"],
+              "matched_terms": [
+                "企业补贴申报"
+              ],
               "semantic_score": 0.88
             },
             "value_score": 0.91,
@@ -93,7 +97,9 @@
               "title_hits": 1,
               "body_hits": 2,
               "matched_tags": [],
-              "matched_terms": ["企业补贴申报"],
+              "matched_terms": [
+                "企业补贴申报"
+              ],
               "semantic_score": null
             },
             "value_score": 0.72,

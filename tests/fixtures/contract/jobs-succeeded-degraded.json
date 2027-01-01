@@ -10,7 +10,9 @@
     },
     "result": {
       "analyzed": 4,
-      "degraded_stages": ["embedding"]
+      "degraded_stages": [
+        "embedding"
+      ]
     },
     "error": null,
     "created_at": "2026-12-30T22:55:00Z",

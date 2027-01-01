@@ -7,7 +7,10 @@ const router = useRouter()
 
 <template>
   <section class="nf">
-    <el-result icon="info" title="404" sub-title="找不到页面">
+    <el-result icon="info" sub-title="找不到页面">
+      <template #title>
+        <h1 class="nf__title">404</h1>
+      </template>
       <template #extra>
         <p class="nf__path">
           <code>{{ route.fullPath }}</code>
@@ -22,6 +25,13 @@ const router = useRouter()
 .nf {
   padding: var(--space-10) var(--space-4);
   text-align: center;
+}
+
+.nf__title {
+  margin: 0;
+  font-size: var(--font-size-h1);
+  line-height: var(--line-height-heading);
+  color: var(--color-text);
 }
 
 .nf__path {

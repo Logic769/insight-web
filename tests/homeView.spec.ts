@@ -479,3 +479,32 @@ describe('HomeView 429 Retry-After 按服务端等待（不固定轮询/不强�
     vi.useRealTimers()
   })
 })
+
+describe('HomeView 静态审查修复：页面隐藏暂停自动刷新', () => {
+  it('隐藏期间不后台刷新，回到前台立即补拉一次并重新计时', async () => {
+    vi.useFakeTimers()
+    const router = makeRouter()
+    await router.push('/')
+    await router.isReady()
+    const wrapper = mount(HomeView, { global: { plugins: [router] } })
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(1)
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
+      expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(1)
+
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
+      expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(3)
+    } finally {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+})

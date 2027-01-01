@@ -812,4 +812,54 @@ function jobSummary(job: Job): string {
 .jobs__empty {
   color: var(--color-text-muted);
 }
+
+@media (max-width: 768px) {
+  .jobs__form :deep(.el-input),
+  .jobs__form :deep(.el-button) {
+    max-width: none;
+  }
+
+  .jobs__card-head {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+
+  .jobs__id {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .jobs__actions {
+    flex-wrap: wrap;
+  }
+
+  .jobs__meta {
+    grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 480px) {
+  .jobs__form {
+    align-items: stretch;
+  }
+
+  .jobs__form :deep(.el-input),
+  .jobs__form :deep(.el-button) {
+    width: 100%;
+  }
+
+  .jobs__actions {
+    flex-direction: column;
+  }
+
+  .jobs__actions :deep(.el-button) {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .jobs__meta {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-1);
+  }
+}
 </style>

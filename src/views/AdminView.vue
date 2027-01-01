@@ -18,6 +18,7 @@ import type { PageState } from '@/utils/pageState'
 import { safeErrorText } from '@/utils/safeMessage'
 import { passwordPolicyError } from '@/utils/password'
 import { formatLocalDateTime } from '@/utils/format'
+import { prefersReducedMotion } from '@/utils/motion'
 import {
   createAdminSite,
   createAdminUser,
@@ -112,6 +113,7 @@ function retryActiveTab(): void {
   else void loadLogs()
 }
 onBeforeUnmount(() => {
+  window.removeEventListener('resize', resizeCharts)
   if (messageTimer !== null) clearTimeout(messageTimer)
   for (const key of Object.keys(controllers) as TabKey[]) {
     controllers[key]?.abort()
@@ -129,10 +131,34 @@ const jobsRef = ref<HTMLElement | null>(null)
 let dailyChart: ECharts | null = null
 let categoryChart: ECharts | null = null
 let jobsChart: ECharts | null = null
+/** 监听图表容器尺寸：侧栏折叠、窗口缩放、网格换列都会触发 resize */
+let chartResizeObserver: { observe: (target: Element) => void; disconnect: () => void } | null =
+  null
 /** 统计请求序号：快速切换 7/30 天时旧响应不能覆盖新结果 */
 let statsRequestId = 0
 
+function resizeCharts(): void {
+  dailyChart?.resize()
+  categoryChart?.resize()
+  jobsChart?.resize()
+}
+
+function disconnectChartResizeObserver(): void {
+  chartResizeObserver?.disconnect()
+  chartResizeObserver = null
+}
+
+function observeChartContainers(): void {
+  disconnectChartResizeObserver()
+  if (typeof window === 'undefined' || typeof window.ResizeObserver !== 'function') return
+  chartResizeObserver = new window.ResizeObserver(() => resizeCharts())
+  for (const el of [dailyRef.value, categoryRef.value, jobsRef.value]) {
+    if (el) chartResizeObserver.observe(el)
+  }
+}
+
 function disposeCharts(): void {
+  disconnectChartResizeObserver()
   dailyChart?.dispose()
   categoryChart?.dispose()
   jobsChart?.dispose()
@@ -167,10 +193,12 @@ async function loadStats(): Promise<void> {
 function drawCharts(): void {
   if (!stats.value) return
   disposeCharts()
+  const reduceMotion = prefersReducedMotion()
 
   if (dailyRef.value) {
     dailyChart = init(dailyRef.value)
     dailyChart.setOption({
+      animation: !reduceMotion,
       tooltip: { trigger: 'axis' },
       grid: { left: 40, right: 16, top: 24, bottom: 32 },
       xAxis: {
@@ -196,6 +224,7 @@ function drawCharts(): void {
   if (categoryRef.value) {
     categoryChart = init(categoryRef.value)
     categoryChart.setOption({
+      animation: !reduceMotion,
       tooltip: { trigger: 'item', formatter: '{b}: {c} ({d}%)' },
       legend: { bottom: 0, textStyle: { fontSize: 11 } },
       series: [
@@ -217,6 +246,7 @@ function drawCharts(): void {
   if (jobsRef.value) {
     jobsChart = init(jobsRef.value)
     jobsChart.setOption({
+      animation: !reduceMotion,
       series: [
         {
           type: 'gauge',
@@ -231,7 +261,7 @@ function drawCharts(): void {
           axisLabel: { show: false },
           pointer: { show: false },
           detail: {
-            valueAnimation: true,
+            valueAnimation: !reduceMotion,
             formatter: '{value}%',
             fontSize: 28,
             offsetCenter: [0, '0%'],
@@ -242,6 +272,7 @@ function drawCharts(): void {
       ],
     })
   }
+  observeChartContainers()
 }
 
 watch(statsDays, () => void loadStats())
@@ -501,6 +532,9 @@ const userForm = ref({
   password: '',
 })
 const tempPassword = ref('')
+function clearTempPassword(): void {
+  tempPassword.value = ''
+}
 /** 幂等重放/未返回临时密码时的显式提示与可操作路径（不能静默当成功） */
 const tempPasswordNotice = ref('')
 
@@ -652,9 +686,9 @@ async function submitUser(): Promise<void> {
 async function patchUser(
   user: AdminUser,
   patch: { role?: 'admin' | 'user'; status?: 'active' | 'disabled' },
-): Promise<void> {
+): Promise<boolean> {
   const key = `user:${user.id}`
-  if (userBusy[key]) return
+  if (userBusy[key]) return false
   userBusy[key] = true
   errorByTab.users = ''
   try {
@@ -668,7 +702,7 @@ async function patchUser(
           '账号操作可能已生效，请手动刷新账号列表确认',
         )
       }
-      return
+      return true
     }
     const confirmed = users.value.find((row) => row.id === user.id)
     if (confirmed) {
@@ -679,11 +713,22 @@ async function patchUser(
         throw new Error('账号状态变更未在服务端生效')
       }
     }
+    return true
   } catch (err) {
     errorByTab.users = describeError(err)
+    return false
   } finally {
     delete userBusy[key]
   }
+}
+
+/** 角色下拉是受控组件：先乐观显示新角色，PATCH/对账失败后恢复原值，避免下拉停留在未生效选项 */
+async function changeUserRole(user: AdminUser, role: 'admin' | 'user'): Promise<void> {
+  if (userBusy[`user:${user.id}`] || user.role === role) return
+  const previousRole = user.role
+  user.role = role
+  const ok = await patchUser(user, { role })
+  if (!ok) user.role = previousRole
 }
 
 async function resetPassword(user: AdminUser): Promise<void> {
@@ -836,6 +881,8 @@ function actionLabel(action: string): string {
 
 // ── Tab 调度 ───────────────────────────────────────────
 watch(activeTab, async (tab) => {
+  if (tab !== 'stats') disposeCharts()
+  if (tab !== 'users') clearTempPassword()
   errorByTab[tab] = ''
   if (tab === 'stats') await loadStats()
   else if (tab === 'sites') await loadSites()
@@ -844,6 +891,7 @@ watch(activeTab, async (tab) => {
 })
 
 onMounted(() => {
+  window.addEventListener('resize', resizeCharts)
   void loadStats()
 })
 </script>
@@ -1024,10 +1072,20 @@ onMounted(() => {
         <span class="muted">共 {{ userTotal }} 个账号</span>
       </div>
 
-      <el-alert v-if="tempPassword" type="success" show-icon :closable="false" class="notice">
+      <el-alert
+        v-if="tempPassword"
+        type="success"
+        show-icon
+        :closable="true"
+        class="notice temp-password-alert"
+        @close="clearTempPassword"
+      >
         <template #title>
           临时密码：<code class="temp">{{ tempPassword }}</code
           >（仅显示一次，请立即转交用户）
+          <el-button link type="primary" class="temp-password-dismiss" @click="clearTempPassword">
+            隐藏
+          </el-button>
         </template>
       </el-alert>
       <el-alert
@@ -1050,7 +1108,7 @@ onMounted(() => {
               size="small"
               :aria-label="`修改 ${row.username} 的角色`"
               :disabled="Boolean(userBusy['user:' + row.id])"
-              @change="(value: 'admin' | 'user') => patchUser(row as AdminUser, { role: value })"
+              @change="(value: 'admin' | 'user') => changeUserRole(row as AdminUser, value)"
             >
               <el-option value="user" label="普通用户" />
               <el-option value="admin" label="管理员" />
@@ -1305,12 +1363,25 @@ onMounted(() => {
   font-size: var(--font-size-xs);
 }
 
+.admin__head-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.admin__jobs-link {
+  white-space: nowrap;
+}
+
 .badge {
+  flex-shrink: 0;
   padding: 2px var(--space-2);
   border-radius: var(--radius-pill);
   background: var(--color-primary-bg);
   color: var(--color-primary);
   font-size: var(--font-size-xs);
+  white-space: nowrap;
 }
 
 .tabs {
@@ -1588,6 +1659,10 @@ onMounted(() => {
   font-size: var(--font-size-body);
 }
 
+.temp-password-dismiss {
+  margin-left: var(--space-2);
+}
+
 .modal {
   position: fixed;
   inset: 0;
@@ -1646,6 +1721,12 @@ onMounted(() => {
 @media (max-width: 768px) {
   .admin {
     padding: var(--space-3);
+  }
+
+  .admin__head {
+    align-items: flex-start;
+    flex-wrap: wrap;
+    gap: var(--space-2);
   }
 
   .stats {

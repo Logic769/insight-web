@@ -842,7 +842,14 @@ describe('WP5 Article 次要区块独立重试与懒加载', () => {
     getArticle.mockResolvedValue(detail())
     listArticles
       .mockRejectedValueOnce(new Error('recommend down'))
-      .mockResolvedValueOnce({ items: [listItem('r1')], total: 1, limit: 6, offset: 0, sort: 'published_desc', undatedExcluded: 0 })
+      .mockResolvedValueOnce({
+        items: [listItem('r1')],
+        total: 1,
+        limit: 6,
+        offset: 0,
+        sort: 'published_desc',
+        undatedExcluded: 0,
+      })
     const wrapper = await mountView()
     expect(wrapper.find('.related__error').text()).toContain('同分类公告加载失败')
     await wrapper.find('.related__retry').trigger('click')
@@ -853,10 +860,14 @@ describe('WP5 Article 次要区块独立重试与懒加载', () => {
   })
 
   it('标签词表失败可单块重试，恢复后显示中文标签名', async () => {
-    getArticle.mockResolvedValue(detail({ tags: [{ tag: 't1', confidence: 0.8, evidence: 'e', engine: 'llm' }] }))
+    getArticle.mockResolvedValue(
+      detail({ tags: [{ tag: 't1', confidence: 0.8, evidence: 'e', engine: 'llm' }] }),
+    )
     listTags
       .mockRejectedValueOnce(new Error('tags down'))
-      .mockResolvedValueOnce([{ id: 't1', name: '标签一', group: 'g', keywords: [], article_count: 1 }])
+      .mockResolvedValueOnce([
+        { id: 't1', name: '标签一', group: 'g', keywords: [], article_count: 1 },
+      ])
     const wrapper = await mountView()
     expect(wrapper.find('.tags__retry').exists()).toBe(true)
     expect(wrapper.text()).toContain('标签词表加载失败')
@@ -870,7 +881,10 @@ describe('WP5 Article 次要区块独立重试与懒加载', () => {
     getArticle.mockResolvedValue(detail())
     getChecklist
       .mockRejectedValueOnce(new Error('checklist down'))
-      .mockResolvedValueOnce({ article_id: 'a1', items: [{ text: '准备材料', basis: 'excerpt', verified: true }] })
+      .mockResolvedValueOnce({
+        article_id: 'a1',
+        items: [{ text: '准备材料', basis: 'excerpt', verified: true }],
+      })
     const wrapper = await mountView()
     expect(wrapper.text()).toContain('第一段正文')
     expect(wrapper.find('.checklist__retry').exists()).toBe(true)
@@ -886,5 +900,58 @@ describe('WP5 Article 次要区块独立重试与懒加载', () => {
     expect(html).toContain('loading="lazy"')
     expect(html).toContain('decoding="async"')
     expect(html).not.toContain('width=')
+  })
+})
+
+describe('ArticleView 静态审查修复：目录滚动偏移/reduced-motion 与 HTML 二次净化', () => {
+  it('点击目录时按 prefers-reduced-motion 选择 smooth/auto 滚动', async () => {
+    const scrollSpy = vi.fn()
+    const proto = Element.prototype as unknown as { scrollIntoView?: typeof scrollSpy }
+    const originalScroll = proto.scrollIntoView
+    const originalMatchMedia = window.matchMedia
+    proto.scrollIntoView = scrollSpy
+    try {
+      getArticle.mockResolvedValue(
+        detail({ body_html: '<h2>章节一</h2><p>正文。</p><h3>章节二</h3>' }),
+      )
+      const wrapper = await mountView()
+      document.body.appendChild(wrapper.element)
+      const item = wrapper.find('.toc__item')
+      expect(item.exists()).toBe(true)
+      await item.trigger('click')
+      expect(scrollSpy).toHaveBeenLastCalledWith({ behavior: 'smooth', block: 'start' })
+
+      window.matchMedia = ((query: string) => ({
+        ...originalMatchMedia(query),
+        matches: query.includes('prefers-reduced-motion'),
+      })) as typeof window.matchMedia
+      await item.trigger('click')
+      expect(scrollSpy).toHaveBeenLastCalledWith({ behavior: 'auto', block: 'start' })
+      wrapper.element.remove()
+      wrapper.unmount()
+    } finally {
+      window.matchMedia = originalMatchMedia
+      if (originalScroll) proto.scrollIntoView = originalScroll
+      else delete proto.scrollIntoView
+    }
+  })
+
+  it('恶意 body_html 经 DOMPurify 二次净化：移除脚本、事件属性与 javascript: 链接', async () => {
+    getArticle.mockResolvedValue(
+      detail({
+        body_html:
+          '<h2>安全正文</h2><p onclick="window.__pwned = 1">第一段</p><script>window.__pwned = 2</script><img src="/safe.png" onerror="window.__pwned = 3"><a href="javascript:alert(1)">恶意链接</a>',
+      }),
+    )
+    const wrapper = await mountView()
+    const body = wrapper.find('.body--rich')
+    expect(body.find('script').exists()).toBe(false)
+    expect(body.html()).not.toContain('onclick')
+    expect(body.html()).not.toContain('onerror')
+    expect(body.html()).not.toMatch(/javascript:/i)
+    expect(body.text()).toContain('第一段')
+    expect(body.find('h2').text()).toBe('安全正文')
+    expect(body.find('img').exists()).toBe(true)
+    expect((window as unknown as { __pwned?: number }).__pwned).toBeUndefined()
   })
 })

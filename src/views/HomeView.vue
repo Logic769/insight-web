@@ -155,14 +155,35 @@ function rescheduleRefresh(delayMs?: number): void {
   refreshTimer = setTimeout(() => {
     refreshTimer = null
     if (refreshDisposed) return
-    if (Date.now() < retryNotBefore) {
-      rescheduleRefresh()
-      return
-    }
-    retryNotBefore = 0
-    loadAll()
-    rescheduleRefresh()
+    // 页面隐藏期间不后台刷新；回到前台由 visibilitychange 统一补拉并重新计时
+    if (document.visibilityState === 'hidden') return
+    runAutoRefresh()
   }, bounded)
+}
+
+/** 到点自动刷新：遵守 Retry-After 等待门槛，刷新后重新排下一次 */
+function runAutoRefresh(): void {
+  if (refreshDisposed) return
+  if (Date.now() < retryNotBefore) {
+    rescheduleRefresh()
+    return
+  }
+  retryNotBefore = 0
+  loadAll()
+  rescheduleRefresh()
+}
+
+/** 页面隐藏时暂停定时刷新；回到前台立即补拉一次并重新计时 */
+function onVisibilityChange(): void {
+  if (refreshDisposed) return
+  if (document.visibilityState === 'hidden') {
+    if (refreshTimer !== null) {
+      clearTimeout(refreshTimer)
+      refreshTimer = null
+    }
+    return
+  }
+  runAutoRefresh()
 }
 
 function blockedMessage(status: 401 | 403): string {
@@ -353,11 +374,13 @@ function refreshAll(): void {
 
 onMounted(() => {
   loadAll()
-  rescheduleRefresh()
+  if (document.visibilityState !== 'hidden') rescheduleRefresh()
+  document.addEventListener('visibilitychange', onVisibilityChange)
 })
 
 onBeforeUnmount(() => {
   refreshDisposed = true
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   if (refreshTimer !== null) {
     clearTimeout(refreshTimer)
     refreshTimer = null
@@ -1294,6 +1317,19 @@ function openArticle(id: string): void {
   .rec__link {
     min-width: 0;
     max-width: 100%;
+  }
+
+  .rec__link {
+    align-items: flex-start;
+  }
+
+  .rec__item-title {
+    display: block;
+    overflow: visible;
+    white-space: normal;
+    text-overflow: clip;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
   }
 
   .todo,

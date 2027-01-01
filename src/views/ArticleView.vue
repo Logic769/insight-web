@@ -11,7 +11,8 @@
  * - POST/DELETE /v1/me/favorites     收藏（浏览历史由后端在详情请求时自动记录）
  *
  * 正文安全：body_html 由 news-crawler 的 html_sanitize 白名单过滤后才落库，
- * 前端只渲染该字段；缺失时用 MarkdownIt（html:false）把纯文本转义后渲染。
+ * 前端渲染前仍用 DOMPurify 做二次净化（纵深防御）；缺失时用 MarkdownIt（html:false）
+ * 把纯文本转义后渲染，同样经过净化。
  * 目录由渲染后的 h2/h3 动态提取，不依赖服务端注入 id。
  *
  * 价值分：详情接口返回文章价值分 value_score（0-1）、服务端档位 value_band 与
@@ -29,6 +30,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useNarrowViewport } from '@/composables/useNarrowViewport'
 import { useAuthStore } from '@/stores/auth'
 import MarkdownIt from 'markdown-it'
+import DOMPurify from 'dompurify'
 import { Star, StarFilled } from '@element-plus/icons-vue'
 import EmptyState from '@/components/EmptyState.vue'
 import ArticleCard from '@/components/ArticleCard.vue'
@@ -47,6 +49,7 @@ import { listTags, tagName, type TagDef } from '@/api/tags'
 import { HttpError, isCanceledError, recoveryActionText } from '@/api/http'
 import { safeErrorText } from '@/utils/safeMessage'
 import { enhanceLazyImages } from '@/utils/lazyImages'
+import { preferredScrollBehavior } from '@/utils/motion'
 import {
   forbiddenHint,
   forbiddenMessage,
@@ -214,8 +217,8 @@ const relevanceSummary = computed(() =>
 /** 优先渲染后端清洗过的 body_html；缺失时把纯文本按 Markdown（禁 HTML）转义渲染 */
 const bodyHtml = computed(() => {
   const raw = article.value?.body_html?.trim()
-  if (raw) return enhanceLazyImages(raw)
-  return enhanceLazyImages(md.render(article.value?.body ?? ''))
+  if (raw) return enhanceLazyImages(DOMPurify.sanitize(raw))
+  return enhanceLazyImages(DOMPurify.sanitize(md.render(article.value?.body ?? '')))
 })
 
 function disconnectTocObserver(): void {
@@ -293,7 +296,7 @@ function jumpToSection(id: string): void {
   }, 500)
   const target = document.getElementById(id)
   if (target && typeof target.scrollIntoView === 'function') {
-    target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    target.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'start' })
   }
 }
 
@@ -1523,6 +1526,7 @@ onBeforeUnmount(() => {
   font-size: var(--font-size-body);
   line-height: 1.8;
   color: var(--color-text);
+  overflow-wrap: anywhere;
 }
 
 .body p {
@@ -1545,7 +1549,9 @@ onBeforeUnmount(() => {
   font-size: var(--font-size-h2);
   line-height: var(--line-height-heading);
   color: var(--color-text);
-  scroll-margin-top: var(--space-6);
+
+  /* 避开 sticky 顶栏：桌面导航高度 + 间距，避免目录跳转后被顶栏遮住 */
+  scroll-margin-top: calc(var(--layout-nav-height) + var(--space-4));
 }
 
 .body--rich :deep(h3) {
@@ -1564,9 +1570,13 @@ onBeforeUnmount(() => {
 
 .body--rich :deep(table) {
   width: 100%;
+  max-width: 100%;
+  display: block;
+  overflow-x: auto;
   margin: var(--space-3) 0;
   border-collapse: collapse;
   font-size: var(--font-size-sm);
+  -webkit-overflow-scrolling: touch;
 }
 
 .body--rich :deep(th),
@@ -1617,6 +1627,7 @@ onBeforeUnmount(() => {
 
 .body--rich :deep(a) {
   color: var(--color-primary);
+  overflow-wrap: anywhere;
 }
 
 .toc {
@@ -1781,6 +1792,12 @@ onBeforeUnmount(() => {
 @media (max-width: 768px) {
   .article {
     padding: var(--space-3);
+  }
+
+  .body--rich :deep(h1),
+  .body--rich :deep(h2),
+  .body--rich :deep(h3) {
+    scroll-margin-top: calc(var(--layout-mobile-nav-height) + var(--space-3));
   }
 
   .head__title {

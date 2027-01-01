@@ -523,3 +523,47 @@ describe('WP5 Profile 列表加载失败可重试', () => {
     expect(wrapper.text()).not.toContain('词表失败')
   })
 })
+
+describe('ProfileView 静态审查修复：tab URL 同步与偏好未加载保护', () => {
+  it('route.query.tab 与页签双向同步，保留其它 query，非法值回退', async () => {
+    const { wrapper, router } = await mountProfile('/profile?tab=history&from=mail')
+    expect(wrapper.text()).toContain('历史公告 h1')
+    expect(router.currentRoute.value.query.tab).toBe('history')
+
+    // 点击页签回写 URL，且不丢掉其它 query
+    await clickTab(wrapper, 2)
+    await flushPromises()
+    expect(router.currentRoute.value.query.tab).toBe('settings')
+    expect(router.currentRoute.value.query.from).toBe('mail')
+    expect(accountApi.getPreferences).toHaveBeenCalledTimes(1)
+
+    // 外部（前进/后退或直接改 URL）切 tab 时同步到当前面板
+    await router.push('/profile?tab=password&from=mail')
+    await flushPromises()
+    await flushPromises()
+    expect(wrapper.text()).toContain('提交修改')
+
+    // 非法值回退默认页签，并规范化 URL，其它 query 保留
+    await router.push('/profile?tab=bogus&from=mail')
+    await flushPromises()
+    await flushPromises()
+    expect(router.currentRoute.value.query.tab).toBe('favorites')
+    expect(router.currentRoute.value.query.from).toBe('mail')
+    expect(wrapper.text()).toContain('收藏公告 f1')
+  })
+
+  it('偏好读取失败时隐藏可编辑表单/保存入口，只提供重试；重试成功后恢复', async () => {
+    accountApi.getPreferences.mockRejectedValueOnce(new Error('偏好接口不可用'))
+    const { wrapper } = await mountProfile('/profile?tab=settings')
+    expect(wrapper.text()).toContain('读取设置失败')
+    expect(wrapper.find('.retry-preferences').exists()).toBe(true)
+    expect(wrapper.find('.settings__checks').exists()).toBe(false)
+    expect(wrapper.findAll('button').some((node) => node.text().includes('保存设置'))).toBe(false)
+    expect(accountApi.savePreferences).not.toHaveBeenCalled()
+
+    await wrapper.find('.retry-preferences').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.settings__checks').exists()).toBe(true)
+    expect(wrapper.findAll('button').some((node) => node.text().includes('保存设置'))).toBe(true)
+  })
+})

@@ -7,12 +7,18 @@
     "data": null,
     "details": [
       {
-        "loc": ["query", "limit"],
+        "loc": [
+          "query",
+          "limit"
+        ],
         "msg": "ensure this value is greater than 0",
         "type": "value_error"
       },
       {
-        "loc": ["body", "type"],
+        "loc": [
+          "body",
+          "type"
+        ],
         "msg": "field required",
         "type": "missing"
       }

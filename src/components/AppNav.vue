@@ -9,7 +9,7 @@
  * 消息通知（5）：顶部铃铛展示未读角标，下拉查看新分析出的项目申报公告；
  * 打开通知即标记已读，侧栏折叠不影响。数据来自 /v1/notifications。
  */
-import { computed, markRaw, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, markRaw, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import {
@@ -33,6 +33,9 @@ import {
 } from '@/api/notifications'
 import { formatRelativeTime } from '@/utils/format'
 import { isImeConfirming } from '@/utils/ime'
+import { isCanceledError } from '@/api/http'
+import { retryAfterDelayMs, RETRY_AFTER_MAX_MS } from '@/utils/retryAfter'
+import { safeErrorText } from '@/utils/safeMessage'
 
 const router = useRouter()
 const route = useRoute()
@@ -60,11 +63,62 @@ const bellRef = ref<HTMLElement | null>(null)
 const bellBtnRef = ref<{ $el?: HTMLElement } | null>(null)
 const notifications = ref<NotificationItem[]>([])
 const unreadCount = ref(0)
-let bellTimer: ReturnType<typeof setInterval> | null = null
+const bellError = ref('')
+/** 单条通知标记已读的在途锁：防重复点击，服务端确认前不改本地已读态 */
+const pendingReadIds = reactive<Record<number, boolean>>({})
+const readAllPending = ref(false)
+/** 通知轮询按服务端 Retry-After 调整下一次等待（不固定 60s 强刷） */
+const BELL_DEFAULT_INTERVAL_MS = 60_000
+let bellRetryNotBefore = 0
+let bellAlive = true
+let bellTimer: ReturnType<typeof setTimeout> | null = null
 /** 通知请求序号：全部已读/单条已读会推进版本，迟到的轮询响应不得把已读状态冲回去 */
 let notificationRequestId = 0
+/** 导航/会话代次：等待已读确认期间切页或换账号后，旧的点击不得再执行导航 */
+let navigationEpoch = 0
+let sessionEpoch = 0
 /** 通知请求中止器：切账号/隐藏/卸载时取消在途请求 */
 let notificationController: AbortController | null = null
+
+watch(
+  () => route.fullPath,
+  () => {
+    navigationEpoch += 1
+  },
+)
+
+function clearBellTimer(): void {
+  if (bellTimer !== null) {
+    clearTimeout(bellTimer)
+    bellTimer = null
+  }
+}
+
+/** 有界调度下一次通知轮询：默认 60s，遇 429/503 Retry-After 按服务端等待（上限 30 分钟） */
+function scheduleBellPoll(delayMs?: number): void {
+  clearBellTimer()
+  if (!bellAlive) return
+  const serverWait = bellRetryNotBefore - Date.now()
+  const requestedDelay = delayMs ?? BELL_DEFAULT_INTERVAL_MS
+  // 已有更晚的 Retry-After 时不因后续更短等待而提前轮询
+  const rawDelay = serverWait > 0 ? Math.max(requestedDelay, serverWait) : requestedDelay
+  const bounded = Math.max(1000, Math.min(rawDelay, RETRY_AFTER_MAX_MS))
+  bellTimer = setTimeout(() => {
+    bellTimer = null
+    if (!bellAlive) return
+    if (Date.now() < bellRetryNotBefore) {
+      scheduleBellPoll()
+      return
+    }
+    if (document.visibilityState === 'hidden') {
+      scheduleBellPoll()
+      return
+    }
+    void loadNotifications(true).finally(() => {
+      if (bellAlive) scheduleBellPoll()
+    })
+  }, bounded)
+}
 
 async function loadNotifications(silent = false): Promise<void> {
   const requestId = ++notificationRequestId
@@ -77,10 +131,18 @@ async function loadNotifications(silent = false): Promise<void> {
     if (requestId !== notificationRequestId) return
     notifications.value = page.items
     unreadCount.value = page.unread
+    bellError.value = ''
+    bellRetryNotBefore = 0
   } catch (error) {
     if (controller.signal.aborted) return
-    void error
+    if (isCanceledError(error)) return
     // 铃铛是辅助信息：后端短暂不可用时不打扰用户，保留上一次成功的数据
+    bellError.value = safeErrorText(error, '通知加载失败，请稍后重试')
+    const wait = retryAfterDelayMs(error)
+    if (wait !== null) {
+      bellRetryNotBefore = Math.max(bellRetryNotBefore, Date.now() + wait)
+      scheduleBellPoll(wait)
+    }
   } finally {
     if (notificationController === controller) notificationController = null
     if (requestId === notificationRequestId && !silent) bellLoading.value = false
@@ -108,21 +170,28 @@ function onDocumentKeydown(event: KeyboardEvent): void {
 
 function onVisibilityChange(): void {
   if (document.visibilityState === 'visible') {
-    void loadNotifications(true)
+    // 仍处于服务端 Retry-After 等待期时，回前台也不提前发请求，只重排剩余等待
+    if (Date.now() < bellRetryNotBefore) {
+      scheduleBellPoll()
+      return
+    }
+    void loadNotifications(true).finally(() => {
+      if (bellAlive) scheduleBellPoll()
+    })
   } else {
     notificationRequestId += 1
     notificationController?.abort()
     notificationController = null
     bellLoading.value = false
+    clearBellTimer()
   }
 }
 
 onMounted(() => {
-  void loadNotifications(true)
-  bellTimer = setInterval(() => {
-    if (document.visibilityState === 'hidden') return
-    void loadNotifications(true)
-  }, 60_000)
+  bellAlive = true
+  void loadNotifications(true).finally(() => {
+    if (bellAlive) scheduleBellPoll()
+  })
   document.addEventListener('mousedown', onDocumentPointerDown)
   document.addEventListener('keydown', onDocumentKeydown)
   document.addEventListener('visibilitychange', onVisibilityChange)
@@ -133,6 +202,7 @@ watch(
   () => user.value?.id ?? null,
   (nextUserId, previousUserId) => {
     if (nextUserId === previousUserId) return
+    sessionEpoch += 1
     notificationRequestId += 1
     notificationController?.abort()
     notificationController = null
@@ -145,23 +215,58 @@ watch(
 )
 
 async function openNotification(item: NotificationItem): Promise<void> {
-  bellOpen.value = false
+  if (pendingReadIds[item.id]) return
+  // 记录发起点击时的导航/会话代次：等待服务端确认期间用户切页、换账号或组件已卸载时，不执行旧导航
+  const startedNavigation = navigationEpoch
+  const startedSession = sessionEpoch
+  const startedFullPath = route.fullPath
+  const startedToken = auth.token
+  // 已读状态只受组件存活/会话切换影响；导航还要确认期间用户没有切页
+  const sessionCurrent = (): boolean =>
+    bellAlive && sessionEpoch === startedSession && auth.token === startedToken
+  const canNavigate = (): boolean =>
+    sessionCurrent() && navigationEpoch === startedNavigation && route.fullPath === startedFullPath
   if (!item.read) {
-    // 乐观更新并作废在途轮询，不等待标记接口返回就跳转，避免网络慢时点击无响应
-    notificationRequestId += 1
-    notificationController?.abort()
-    notificationController = null
-    bellLoading.value = false
-    item.read = true
-    unreadCount.value = Math.max(0, unreadCount.value - 1)
-    void markNotificationRead(item.id).catch(() => {
-      // 标记失败不阻断跳转：下次打开会重新拉取真实已读状态
-    })
+    // 服务端确认后才更新已读态与角标；失败保留未读，用户可再次点击重试
+    pendingReadIds[item.id] = true
+    bellError.value = ''
+    try {
+      const updated = await markNotificationRead(item.id)
+      if (updated && updated.read === false) {
+        throw new Error('服务端未确认已读')
+      }
+      if (sessionCurrent()) {
+        notificationRequestId += 1
+        notificationController?.abort()
+        notificationController = null
+        bellLoading.value = false
+        const current = notifications.value.find((row) => row.id === item.id)
+        if (current && !current.read) {
+          current.read = true
+          current.read_at = updated?.read_at ?? current.read_at
+          unreadCount.value = Math.max(0, unreadCount.value - 1)
+        } else if (current) {
+          current.read = true
+        }
+      }
+    } catch (error) {
+      if (sessionCurrent() && !isCanceledError(error)) {
+        bellError.value = `标记已读失败：${safeErrorText(error, '请稍后重试')}`
+      }
+      return
+    } finally {
+      delete pendingReadIds[item.id]
+    }
   }
+  if (!canNavigate()) return
+  bellOpen.value = false
   await router.push({ name: 'article', params: { id: item.article_id } })
 }
 
 async function readAllNotifications(): Promise<void> {
+  if (readAllPending.value) return
+  readAllPending.value = true
+  bellError.value = ''
   try {
     await markAllNotificationsRead()
     notificationRequestId += 1
@@ -170,9 +275,21 @@ async function readAllNotifications(): Promise<void> {
     bellLoading.value = false
     notifications.value = notifications.value.map((item) => ({ ...item, read: true }))
     unreadCount.value = 0
-  } catch {
+  } catch (error) {
     // 失败保持原状，用户可重试
+    if (!isCanceledError(error)) {
+      bellError.value = `全部已读失败：${safeErrorText(error, '请稍后重试')}`
+    }
+  } finally {
+    readAllPending.value = false
   }
+}
+
+function retryNotifications(): void {
+  bellError.value = ''
+  void loadNotifications().finally(() => {
+    if (bellAlive) scheduleBellPoll()
+  })
 }
 
 const menu = computed(() => {
@@ -261,11 +378,11 @@ function onGlobalEnter(event: Event | KeyboardEvent): void {
 const foldIcon = computed(() => (collapsed.value ? Expand : Fold))
 
 onBeforeUnmount(() => {
+  bellAlive = false
   notificationRequestId += 1
   notificationController?.abort()
   notificationController = null
-  if (bellTimer !== null) clearInterval(bellTimer)
-  bellTimer = null
+  clearBellTimer()
   document.removeEventListener('mousedown', onDocumentPointerDown)
   document.removeEventListener('keydown', onDocumentKeydown)
   document.removeEventListener('visibilitychange', onVisibilityChange)
@@ -372,6 +489,12 @@ onBeforeUnmount(() => {
                   全部已读
                 </el-button>
               </div>
+              <div v-if="bellError" class="nav__bell-error" role="alert">
+                <span>{{ bellError }}</span>
+                <el-button class="nav__bell-retry" link type="primary" @click="retryNotifications">
+                  重试
+                </el-button>
+              </div>
               <p v-if="bellLoading" class="nav__bell-empty">加载中…</p>
               <p v-else-if="notifications.length === 0" class="nav__bell-empty">暂无新消息</p>
               <el-scrollbar v-else max-height="360px">
@@ -380,6 +503,8 @@ onBeforeUnmount(() => {
                     <el-button
                       class="nav__bell-item"
                       :class="{ 'nav__bell-item--unread': !item.read }"
+                      :disabled="Boolean(pendingReadIds[item.id])"
+                      :aria-busy="Boolean(pendingReadIds[item.id])"
                       text
                       @click="openNotification(item)"
                     >
@@ -606,6 +731,19 @@ onBeforeUnmount(() => {
   color: var(--color-text-muted);
   font-size: var(--font-size-sm);
   text-align: center;
+}
+
+.nav__bell-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-split);
+  background: var(--color-error-bg);
+  color: var(--color-error);
+  font-size: var(--font-size-xs);
 }
 
 .nav__bell-list {

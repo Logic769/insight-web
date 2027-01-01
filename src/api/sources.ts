@@ -1,4 +1,4 @@
-import { http } from './http'
+import { currentAuthToken, http } from './http'
 import { createSharedRequest } from './sharedRequest'
 
 /**
@@ -31,6 +31,8 @@ interface SourcesResponse {
 }
 
 let cache: SourceStat[] | null = null
+/** 缓存所属登录态（token）：登出/切换用户后旧缓存立即失效，不跨账号复用 */
+let cacheToken: string | null = null
 /** 请求代次：force=true 发起的新请求推进代次，旧响应不能覆盖新缓存 */
 let generation = 0
 /**
@@ -52,6 +54,7 @@ export async function listSources(
   force = false,
   options: { signal?: AbortSignal } = {},
 ): Promise<SourceStat[]> {
+  syncAuthScope()
   if (!force && cache) return cache
   if (force) {
     cache = null
@@ -68,5 +71,15 @@ export async function listSources(
 export function resetSourceCache(): void {
   generation += 1
   cache = null
+  cacheToken = currentAuthToken()
+  shared.detach()
+}
+
+function syncAuthScope(): void {
+  const token = currentAuthToken()
+  if (token === cacheToken) return
+  cacheToken = token
+  cache = null
+  generation += 1
   shared.detach()
 }

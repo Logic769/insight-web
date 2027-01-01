@@ -5,7 +5,9 @@
     "query": "2026年度项目申报",
     "mode": "hybrid",
     "matched_tags": [],
-    "terms": ["项目申报"],
+    "terms": [
+      "项目申报"
+    ],
     "sort": "relevance",
     "total": 100,
     "count": 2,
@@ -59,8 +61,12 @@
               "tag_confidence": 0.8,
               "title_hits": 2,
               "body_hits": 5,
-              "matched_tags": ["apply_deadline"],
-              "matched_terms": ["项目申报"],
+              "matched_tags": [
+                "apply_deadline"
+              ],
+              "matched_terms": [
+                "项目申报"
+              ],
               "semantic_score": 0.9
             },
             "value_score": 0.91,
@@ -92,7 +98,9 @@
               "title_hits": 1,
               "body_hits": 2,
               "matched_tags": [],
-              "matched_terms": ["项目申报"],
+              "matched_terms": [
+                "项目申报"
+              ],
               "semantic_score": null
             },
             "value_score": 0.72,

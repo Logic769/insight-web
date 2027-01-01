@@ -19,6 +19,8 @@ import axios, { type AxiosError, type AxiosRequestConfig, type AxiosResponse } f
 export interface ApiError {
   status: number
   message: string
+  /** 请求关联 ID（X-Request-ID）：客户端生成或服务端回显，用于脱敏排障 */
+  traceId?: string
   /** 业务码（与 news-insight/app/wire.py 对齐）；未知时为 0 */
   code?: number
   /** 机器可读字符串码（error.code，如 checklist_not_found） */
@@ -134,10 +136,12 @@ export interface HttpErrorInit {
   retryAfterSeconds?: number
   retryAfterAt?: string
   retryable?: boolean
+  traceId?: string
 }
 
 export class HttpError extends Error implements ApiError {
   readonly status: number
+  readonly traceId: string
   readonly code: number
   readonly machineCode: string
   readonly details: unknown
@@ -150,6 +154,7 @@ export class HttpError extends Error implements ApiError {
     super(message)
     this.name = 'HttpError'
     this.status = status
+    this.traceId = init.traceId ?? ''
     this.code = init.code ?? 0
     this.machineCode = init.machineCode ?? ''
     this.details = init.details
@@ -190,6 +195,17 @@ export const DEFAULT_RETRY_BASE_MS = 500
 export const DEFAULT_RETRY_MAX_MS = 30_000
 /** Retry-After 超过该上限时不再自动等待/重试，直接把错误（含等待秒数）交给界面 */
 export const MAX_RETRY_AFTER_MS = 30_000
+
+/** 请求关联 ID 生成：优先随机 UUID，退化到时间戳+计数器（不包含用户信息/正文）。 */
+let requestIdCounter = 0
+export function createRequestId(): string {
+  const cryptoObj = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto
+  if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
+    return cryptoObj.randomUUID()
+  }
+  requestIdCounter += 1
+  return `req-${Date.now().toString(36)}-${requestIdCounter.toString(36)}`
+}
 
 /** 只重试这些状态码：4xx 是请求本身有问题，重试没有意义 */
 const RETRYABLE_STATUS = new Set([408, 425, 500, 502, 503, 504])
@@ -245,6 +261,8 @@ export interface RequestOptions extends Omit<AxiosRequestConfig, 'url' | 'data'>
   retryBaseDelayMs?: number
   /** 退避与 Retry-After 等待上限（毫秒），默认 30s */
   retryMaxDelayMs?: number
+  /** 调用方指定的请求关联 ID；缺省由客户端生成并透传 X-Request-ID */
+  requestId?: string
 }
 
 /** 后端统一信封 */
@@ -565,15 +583,26 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
-function toHttpError(error: unknown, timeout: number): HttpError {
+function toHttpError(error: unknown, timeout: number, traceId: string): HttpError {
   if (error instanceof HttpError) return error
   if (axios.isAxiosError(error)) {
     const axiosError = error as AxiosError<unknown>
     if (axiosError.code === 'ERR_CANCELED') {
-      return new HttpError(0, '请求已取消', { machineCode: 'canceled', retryable: false })
+      return new HttpError(0, '请求已取消', {
+        machineCode: 'canceled',
+        retryable: false,
+        traceId,
+      })
     }
     if (axiosError.response) {
       const status = axiosError.response.status
+      const serverTrace = readHeader(axiosError.response.headers, 'x-request-id')
+      const resolvedTrace =
+        typeof serverTrace === 'string' && serverTrace.trim() !== ''
+          ? serverTrace.trim()
+          : typeof serverTrace === 'number'
+            ? String(serverTrace)
+            : traceId
       const parsed = parseErrorPayload(axiosError.response.data, status, {
         statusText: axiosError.response.statusText,
         headers: axiosError.response.headers,
@@ -586,22 +615,26 @@ function toHttpError(error: unknown, timeout: number): HttpError {
         retryAfterSeconds: parsed.retryAfterSeconds,
         retryAfterAt: parsed.retryAfterAt,
         retryable: parsed.retryable,
+        traceId: resolvedTrace,
       })
     }
     if (axiosError.code === 'ECONNABORTED' || axiosError.code === 'ETIMEDOUT') {
       return new HttpError(0, `请求超时（${timeout}ms），后端可能未响应`, {
         machineCode: 'timeout',
         retryable: true,
+        traceId,
       })
     }
     return new HttpError(0, '无法连接后端服务，请确认后端已启动且地址配置正确', {
       machineCode: 'network',
       retryable: true,
+      traceId,
     })
   }
   return new HttpError(0, error instanceof Error ? error.message : '未知网络错误', {
     machineCode: 'network',
     retryable: false,
+    traceId,
   })
 }
 
@@ -651,7 +684,7 @@ export function computeRetryDelayMs(
   return delay
 }
 
-function unwrap<T>(response: AxiosResponse<Envelope<T>>): T {
+function unwrap<T>(response: AxiosResponse<Envelope<T>>, traceId: string): T {
   if (response.status === 204 || response.data === undefined || response.data === null) {
     return undefined as T
   }
@@ -661,6 +694,13 @@ function unwrap<T>(response: AxiosResponse<Envelope<T>>): T {
     return payload as unknown as T
   }
   if (payload.code !== 0) {
+    const serverTrace = readHeader(response.headers, 'x-request-id')
+    const resolvedTrace =
+      typeof serverTrace === 'string' && serverTrace.trim() !== ''
+        ? serverTrace.trim()
+        : typeof serverTrace === 'number'
+          ? String(serverTrace)
+          : traceId
     const parsed = parseErrorPayload(payload, response.status, {
       statusText: response.statusText,
       headers: response.headers,
@@ -673,6 +713,7 @@ function unwrap<T>(response: AxiosResponse<Envelope<T>>): T {
       retryAfterSeconds: parsed.retryAfterSeconds,
       retryAfterAt: parsed.retryAfterAt,
       retryable: parsed.retryable,
+      traceId: resolvedTrace,
     })
   }
   return { data: payload.data, meta: payload.meta } as T
@@ -689,6 +730,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     headers,
     retryBaseDelayMs = DEFAULT_RETRY_BASE_MS,
     retryMaxDelayMs = DEFAULT_RETRY_MAX_MS,
+    requestId,
     ...rest
   } = options
 
@@ -698,6 +740,12 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
   const retryBudget = method === 'GET' || method === 'HEAD' ? retries : 0
   // 记下这次请求用的 token：迟到的 401 只能作废它自己的会话，不能踢掉之后新登录的账号
   const requestToken = authToken
+  // 请求关联 ID：每次逻辑请求稳定一个值（重试沿用同一 ID），写入 X-Request-ID 并随错误对象返回
+  const callerTrace = readHeader(headers, 'x-request-id')
+  const traceId =
+    (typeof requestId === 'string' && requestId.trim() !== '' ? requestId.trim() : '') ||
+    (typeof callerTrace === 'string' && callerTrace.trim() !== '' ? callerTrace.trim() : '') ||
+    createRequestId()
 
   if (trackLoading) {
     pendingCount += 1
@@ -718,20 +766,22 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
           timeout,
           signal: externalSignal,
           // 只有真的带请求体时才声明 Content-Type：GET 带它会触发不必要的预检
-          headers: {
-            ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-            ...(headers as Record<string, string> | undefined),
-          },
-        })
-        return unwrap<T>(response)
+            headers: {
+              ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+              ...(headers as Record<string, string> | undefined),
+              'X-Request-ID': traceId,
+            },
+          })
+        return unwrap<T>(response, traceId)
       } catch (error) {
         if (externalSignal?.aborted) {
           throw new HttpError(0, '请求已取消', {
             machineCode: 'canceled',
             retryable: false,
+            traceId,
           })
         }
-        const httpError = toHttpError(error, timeout)
+        const httpError = toHttpError(error, timeout, traceId)
         if (isRetryableFailure(error, httpError) && attempt < retryBudget) {
           const delay = computeRetryDelayMs(attempt, httpError.retryAfterSeconds, {
             baseMs: retryBaseDelayMs,
@@ -745,6 +795,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
               throw new HttpError(0, '请求已取消', {
                 machineCode: 'canceled',
                 retryable: false,
+                traceId,
               })
             }
             continue

@@ -29,7 +29,14 @@ import { listArticles, type ArticleListItem, type ArticleSort } from '@/api/arti
 import { listIndustries, type IndustryStat } from '@/api/industries'
 import { listSources, sourceFilterOf, type SourceStat } from '@/api/sources'
 import { useLatestRequest } from '@/composables/useLatestRequest'
-import { isCanceledError } from '@/api/http'
+import { HttpError, isCanceledError, recoveryActionText } from '@/api/http'
+import {
+  forbiddenHint,
+  forbiddenMessage,
+  forbiddenStatusOf,
+  type PageState as UiPageState,
+} from '@/utils/pageState'
+import { safeErrorText } from '@/utils/safeMessage'
 import { CATEGORY_ORDER, categoryName } from '@/constants/categories'
 import { sourceName } from '@/constants/sources'
 import { isRangeInverted, isYmd, resolveRange, type TimeRange } from '@/utils/dateRange'
@@ -101,13 +108,29 @@ const hasMore = ref(false)
 const undatedExcluded = ref(0)
 const loading = ref(false)
 const error = ref('')
+const forbiddenStatus = ref<401 | 403 | 0>(0)
 /** 是否成功取过一次数据：区分「首屏加载」与「筛选后确实为空」 */
 const loadedOnce = ref(false)
+const hasStaleData = computed(
+  () => Boolean(error.value && !forbiddenStatus.value && items.value.length > 0),
+)
+const categoryState = computed<UiPageState>(() => {
+  if (forbiddenStatus.value) return 'forbidden'
+  if (rangeInvalid.value) return 'empty'
+  if (loading.value && !loadedOnce.value) return 'initialLoading'
+  if (loading.value) return 'refreshing'
+  if (error.value) return hasStaleData.value ? 'partial' : 'error'
+  if (!loadedOnce.value) return 'initialLoading'
+  if (!items.value.length) return 'empty'
+  return 'loaded'
+})
 
 const sources = ref<SourceStat[]>([])
 const sourcesError = ref('')
+const sourcesLoading = ref(false)
 const industries = ref<IndustryStat[]>([])
 const industriesError = ref('')
+const industriesLoading = ref(false)
 
 const selectedCategory = ref('')
 const selectedSources = ref<string[]>([])
@@ -176,7 +199,11 @@ const statusText = computed(() => {
   if (loading.value) return '正在加载公告…'
   // 这两个必须排在「共 N 条」之前：否则状态行会用上一次的条数配这一次的条件
   if (rangeInvalid.value) return '时间范围无效：开始日期不能晚于结束日期，请调整后重试'
-  if (error.value) return '本次加载失败：' + error.value
+  if (error.value) {
+    return hasStaleData.value
+      ? '刷新失败，显示上次结果：' + error.value
+      : '本次加载失败：' + error.value
+  }
   if (!loadedOnce.value) return ''
   const summary = filterSummary.value ? '（' + filterSummary.value + '）' : ''
   const undated =
@@ -191,6 +218,10 @@ const statusText = computed(() => {
         : '至少 ' + total.value + ' 条公告'
   return totalText + summary + undated
 })
+
+function goLogin(): void {
+  void router.push({ path: '/login', query: { redirect: route.fullPath } }).catch(() => undefined)
+}
 
 const emptyTitle = computed(() => (hasFilters.value ? '没有符合条件的公告' : '暂无公告'))
 const emptyDescription = computed(() =>
@@ -381,6 +412,7 @@ async function run(): Promise<void> {
     // 倒置区间后端会返回空集，用户会误以为是「真的没数据」；这里不发请求，交给状态行提示
     loading.value = false
     error.value = ''
+    forbiddenStatus.value = 0
     items.value = []
     total.value = 0
     totalScope.value = undefined
@@ -392,6 +424,7 @@ async function run(): Promise<void> {
   requestController = controller
   loading.value = true
   error.value = ''
+  forbiddenStatus.value = 0
   try {
     const range = activeRange.value
     const scoped = timeRange.value !== 'all'
@@ -427,7 +460,15 @@ async function run(): Promise<void> {
   } catch (err) {
     if (!latest.isCurrent(requestId)) return
     if (controller.signal.aborted || isCanceledError(err)) return
-    error.value = err instanceof Error ? err.message : '加载公告失败'
+    const status = forbiddenStatusOf(err)
+    forbiddenStatus.value = status
+    error.value = status
+      ? forbiddenMessage(status, '分类浏览')
+      : safeErrorText(
+          err,
+          err instanceof HttpError ? recoveryActionText(err) : '加载公告失败',
+        )
+    // 旧数据保留在 items 中，由 partial 态与横幅提示「显示上次结果」
   } finally {
     if (latest.isCurrent(requestId)) loading.value = false
   }
@@ -552,23 +593,33 @@ function changePageSize(size: number): void {
 
 /** 发布单位候选取自后端统计；失败只是少一组筛选项，不阻塞浏览 */
 async function loadSources(): Promise<void> {
+  sourcesLoading.value = true
+  sourcesError.value = ''
   try {
     sources.value = await listSources(false, {
       ...(metaController ? { signal: metaController.signal } : {}),
     })
-  } catch {
-    sourcesError.value = '发布单位加载失败，其他筛选不受影响'
+  } catch (err) {
+    if (isCanceledError(err)) return
+    sourcesError.value = `发布单位加载失败：${safeErrorText(err, '请稍后重试')}`
+  } finally {
+    sourcesLoading.value = false
   }
 }
 
 /** 行业候选取自受控词表；失败同样只少一组筛选项 */
 async function loadIndustries(): Promise<void> {
+  industriesLoading.value = true
+  industriesError.value = ''
   try {
     industries.value = await listIndustries(false, {
       ...(metaController ? { signal: metaController.signal } : {}),
     })
-  } catch {
-    industriesError.value = '行业领域加载失败，其他筛选不受影响'
+  } catch (err) {
+    if (isCanceledError(err)) return
+    industriesError.value = `行业领域加载失败：${safeErrorText(err, '请稍后重试')}`
+  } finally {
+    industriesLoading.value = false
   }
 }
 
@@ -591,7 +642,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="category">
+  <section class="category" :data-state="categoryState" :aria-busy="loading">
     <header class="page-head">
       <h1>分类浏览</h1>
       <p class="page-head__desc">
@@ -687,7 +738,18 @@ onBeforeUnmount(() => {
         title="开始日期不能晚于结束日期，请调整后重试。"
       />
 
-      <div class="adv-row">
+      <div
+        class="adv-row"
+        :data-state="
+          sourcesError
+            ? 'error'
+            : sourcesLoading
+              ? 'initialLoading'
+              : sources.length
+                ? 'loaded'
+                : 'empty'
+        "
+      >
         <span class="adv-row__label">发布单位</span>
         <div class="adv-row__body">
           <div class="chip-row">
@@ -705,11 +767,33 @@ onBeforeUnmount(() => {
               <span class="chip__count num">{{ item.count }}</span>
             </el-button>
           </div>
-          <span v-if="!sources.length" class="adv-hint">{{ sourcesError || '暂无可选来源' }}</span>
+          <p v-if="sourcesError" class="adv-hint" role="alert">
+            {{ sourcesError }}
+            <el-button
+              link
+              type="primary"
+              class="adv-retry"
+              @click="loadSources"
+            >
+              重试
+            </el-button>
+          </p>
+          <span v-else-if="!sources.length" class="adv-hint">暂无可选来源</span>
         </div>
       </div>
 
-      <div class="adv-row">
+      <div
+        class="adv-row"
+        :data-state="
+          industriesError
+            ? 'error'
+            : industriesLoading
+              ? 'initialLoading'
+              : industries.length
+                ? 'loaded'
+                : 'empty'
+        "
+      >
         <span class="adv-row__label">行业领域</span>
         <div class="adv-row__body">
           <div class="chip-row">
@@ -738,9 +822,13 @@ onBeforeUnmount(() => {
               }}</span>
             </el-button>
           </div>
-          <span v-if="!industries.length" class="adv-hint">
-            {{ industriesError || '暂无可选行业' }}
-          </span>
+          <p v-if="industriesError" class="adv-hint" role="alert">
+            {{ industriesError }}
+            <el-button link type="primary" class="adv-retry" @click="loadIndustries">
+              重试
+            </el-button>
+          </p>
+          <span v-else-if="!industries.length" class="adv-hint">暂无可选行业</span>
         </div>
       </div>
 
@@ -775,9 +863,41 @@ onBeforeUnmount(() => {
 
     <p class="status" role="status">{{ statusText }}</p>
 
-    <SkeletonList v-if="loading" :rows="skeletonRows" />
+    <p v-if="loading && loadedOnce" class="block-refreshing" role="status" aria-live="polite">
+      正在刷新公告…
+    </p>
 
-    <EmptyState v-else-if="error" variant="error" title="公告加载失败" :description="error">
+    <p
+      v-if="categoryState === 'partial' && error"
+      class="block-stale"
+      role="alert"
+    >
+      刷新失败，显示上次结果：{{ error }}
+      <el-button link type="primary" class="block-stale__retry" @click="run">重试</el-button>
+    </p>
+
+    <EmptyState
+      v-if="categoryState === 'forbidden'"
+      variant="error"
+      :title="forbiddenStatus === 401 ? '登录状态已失效' : '无权限查看分类公告'"
+      :description="`${error}。${forbiddenHint(forbiddenStatus)}`"
+    >
+      <template #action>
+        <el-button v-if="forbiddenStatus === 401" type="primary" @click="goLogin">
+          重新登录
+        </el-button>
+        <span v-else>请联系管理员开通浏览权限。</span>
+      </template>
+    </EmptyState>
+
+    <SkeletonList v-else-if="categoryState === 'initialLoading'" :rows="skeletonRows" />
+
+    <EmptyState
+      v-else-if="categoryState === 'error'"
+      variant="error"
+      title="公告加载失败"
+      :description="error"
+    >
       <template #action>
         <el-button type="primary" @click="run">重试</el-button>
       </template>

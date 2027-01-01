@@ -12,7 +12,9 @@
     "file": "manifest.sha256",
     "algorithm": "sha256",
     "format": "<64位小写hex><两个空格><目录内相对路径>",
-    "excludes": ["manifest.sha256"],
+    "excludes": [
+      "manifest.sha256"
+    ],
     "covers": "本目录其余所有文件（JSON fixtures、expectations.json、README.md、verify.mjs）",
     "mirror_rule": "三处目录所有文件必须逐字节一致，SHA-256 相同；客户端测试先校验 manifest 再消费",
     "verify_command": "node verify.mjs"
@@ -31,7 +33,12 @@
     },
     "error": {
       "http_ge_400": true,
-      "top_level_fields": ["code", "msg", "data", "details?"],
+      "top_level_fields": [
+        "code",
+        "msg",
+        "data",
+        "details?"
+      ],
       "nested_error_fields": [
         "code",
         "status",
@@ -42,7 +49,12 @@
         "retry_after_at?"
       ],
       "legacy_compatible": "旧客户端继续读取顶层 code/msg/data/details；新客户端优先读取 error.*，缺失时回退旧形状",
-      "message_priority": ["顶层 msg", "error.message", "detail", "HTTP 状态兜底"],
+      "message_priority": [
+        "顶层 msg",
+        "error.message",
+        "detail",
+        "HTTP 状态兜底"
+      ],
       "retry_after_consistency": "存在 Retry-After 响应头时，与 error.retry_after_seconds 一致；客户端等待计算以响应头优先",
       "retryable_false_rule": "服务端显式 error.retryable=false 时，即使 503/5xx 也不得自动重试（含 GET）",
       "forbidden_in_error": [
@@ -57,31 +69,42 @@
   },
   "recovery_classes": {
     "reauth": {
-      "http": [401],
+      "http": [
+        401
+      ],
       "user_action": "提示会话已过期并重新登录",
       "auto_retry_get": false,
       "auto_retry_write": false
     },
     "permission": {
-      "http": [403],
+      "http": [
+        403
+      ],
       "user_action": "提示当前账号无权限/联系管理员",
       "auto_retry_get": false,
       "auto_retry_write": false
     },
     "not_found": {
-      "http": [404],
+      "http": [
+        404
+      ],
       "user_action": "提示内容不存在/已下线并返回列表",
       "auto_retry_get": false,
       "auto_retry_write": false
     },
     "conflict": {
-      "http": [409],
+      "http": [
+        409
+      ],
       "user_action": "提示状态已变化/操作冲突；刷新后重试或说明不可恢复",
       "auto_retry_get": false,
       "auto_retry_write": false
     },
     "validation": {
-      "http": [400, 422],
+      "http": [
+        400,
+        422
+      ],
       "user_action": "指出字段/最大批量/无效项；修正后由用户重新提交",
       "auto_retry_get": false,
       "auto_retry_write": false
@@ -106,8 +129,19 @@
     }
   },
   "pagination_meta_rules": {
-    "fields": ["total", "count", "limit", "offset", "has_more", "total_scope", "as_of?"],
-    "total_scope_values": ["exact", "lower_bound"],
+    "fields": [
+      "total",
+      "count",
+      "limit",
+      "offset",
+      "has_more",
+      "total_scope",
+      "as_of?"
+    ],
+    "total_scope_values": [
+      "exact",
+      "lower_bound"
+    ],
     "alias_compat": "旧 search 的 total_scope=candidate 仅作为 lower_bound 兼容读取；新响应不再输出 candidate",
     "has_more": "exact 时为 offset + count < total；lower_bound/截断时保守为 true（除非确定没有更多）",
     "count": "本页 data 实际返回条数；search 为 groups[].items 实际渲染总条数",
@@ -614,7 +648,10 @@
       "as_of": "2026-12-31T08:00:00.000Z",
       "sort": "published_desc",
       "undated_excluded": 1,
-      "expected_ids": ["demo-art-0001", "demo-art-0002"],
+      "expected_ids": [
+        "demo-art-0001",
+        "demo-art-0002"
+      ],
       "assertions": {
         "has_more_formula": "offset + count < total == false",
         "total_is_exact": true,
@@ -635,7 +672,10 @@
       "offset": 0,
       "has_more": true,
       "as_of": "2026-12-31T08:00:00.000Z",
-      "expected_ids": ["demo-art-0001", "demo-art-0002"],
+      "expected_ids": [
+        "demo-art-0001",
+        "demo-art-0002"
+      ],
       "assertions": {
         "has_more_formula": "offset + count < total == true",
         "total_scope_requires_join_fix": true,
@@ -656,7 +696,10 @@
       "offset": 0,
       "has_more": false,
       "as_of": "2026-12-31T08:00:00.000Z",
-      "expected_ids": ["demo-art-0001", "demo-art-0002"],
+      "expected_ids": [
+        "demo-art-0001",
+        "demo-art-0002"
+      ],
       "assertions": {
         "has_more_formula": "offset + count < total == false",
         "total_scope_requires_join_fix": true
@@ -766,7 +809,9 @@
         "keyword_complement_candidates": 0,
         "keyword_complement_truncated": false
       },
-      "retrieval_present": ["semantic"],
+      "retrieval_present": [
+        "semantic"
+      ],
       "assertions": {
         "semantic_candidates_truncated_is_separate_from_truncated": true,
         "ui_must_show_semantic_candidates_incomplete": true
@@ -835,7 +880,10 @@
         "keyword_complement_candidates": 1,
         "keyword_complement_truncated": false
       },
-      "retrieval_present": ["keyword_complement", "semantic"],
+      "retrieval_present": [
+        "keyword_complement",
+        "semantic"
+      ],
       "assertions": {
         "ui_must_show_index_updating": true,
         "complement_items_marked_as_keyword_complement": true,
@@ -870,7 +918,10 @@
         "candidates_truncated": false,
         "keyword_truncated": true
       },
-      "retrieval_present": ["keyword", "semantic"],
+      "retrieval_present": [
+        "keyword",
+        "semantic"
+      ],
       "assertions": {
         "keyword_truncation_must_be_distinguished_from_candidate_truncation": true,
         "ui_must_show_results_incomplete": true
@@ -891,7 +942,12 @@
         "headers": {},
         "idempotent_replay": false,
         "request_example": {
-          "article_ids": ["demo-art-0001", "demo-art-0002", "not a valid id!!", "demo-art-0001"]
+          "article_ids": [
+            "demo-art-0001",
+            "demo-art-0002",
+            "not a valid id!!",
+            "demo-art-0001"
+          ]
         },
         "expected": {
           "requested_count": 4,
@@ -902,9 +958,18 @@
           "favorite_total": 4,
           "meta_favorite_total": 4,
           "meta_count": 3,
-          "result_statuses": ["removed", "already_absent", "invalid"],
-          "removed_article_ids": ["demo-art-0001"],
-          "not_removed_article_ids": ["demo-art-0002", "not a valid id!!"],
+          "result_statuses": [
+            "removed",
+            "already_absent",
+            "invalid"
+          ],
+          "removed_article_ids": [
+            "demo-art-0001"
+          ],
+          "not_removed_article_ids": [
+            "demo-art-0002",
+            "not a valid id!!"
+          ],
           "invariants": [
             "removed_count + not_removed_count == unique_count",
             "unique_count == requested_count - duplicate_dropped(1)",
@@ -924,7 +989,12 @@
         "idempotent_replay": true,
         "replay_of": "batch-delete-success.json",
         "request_example": {
-          "article_ids": ["demo-art-0001", "demo-art-0002", "not a valid id!!", "demo-art-0001"]
+          "article_ids": [
+            "demo-art-0001",
+            "demo-art-0002",
+            "not a valid id!!",
+            "demo-art-0001"
+          ]
         },
         "expected": {
           "requested_count": 4,
@@ -935,9 +1005,18 @@
           "favorite_total": 4,
           "meta_favorite_total": 4,
           "meta_count": 3,
-          "result_statuses": ["removed", "already_absent", "invalid"],
-          "removed_article_ids": ["demo-art-0001"],
-          "not_removed_article_ids": ["demo-art-0002", "not a valid id!!"],
+          "result_statuses": [
+            "removed",
+            "already_absent",
+            "invalid"
+          ],
+          "removed_article_ids": [
+            "demo-art-0001"
+          ],
+          "not_removed_article_ids": [
+            "demo-art-0002",
+            "not a valid id!!"
+          ],
           "invariants": [
             "same request key replay returns original counts verbatim",
             "idempotent_replay == true"

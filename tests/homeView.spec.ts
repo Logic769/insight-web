@@ -4,6 +4,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { RouterLink, createMemoryHistory, createRouter, type Router } from 'vue-router'
+import { HttpError } from '@/api/http'
 
 vi.mock('@/api/articles', () => ({ listArticles: vi.fn() }))
 vi.mock('@/api/category', () => ({ categoryStats: vi.fn(), listCategories: vi.fn() }))
@@ -377,5 +378,104 @@ describe('HomeView：自动刷新、单飞与卸载中止', () => {
     expect(cards[0].text()).toContain('1')
     expect(cards[2].text()).toContain('—')
     expect(wrapper.text()).toContain('部分数据加载失败：待办')
+  })
+})
+
+describe('HomeView 429 Retry-After 按服务端等待（不固定轮询/不强刷）', () => {
+  it('429 带 Retry-After 时重排自动刷新，等待期内人工刷新不发请求，到点后恢复', async () => {
+    vi.useFakeTimers()
+    const router = makeRouter()
+    await router.push('/')
+    await router.isReady()
+    const wrapper = mount(HomeView, { global: { plugins: [router] } })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(1)
+
+    vi.mocked(listArticles).mockRejectedValueOnce(
+      new HttpError(429, '太频繁', { retryAfterSeconds: 120, retryable: true }),
+    )
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('更新失败，显示上次结果')
+
+    // 等待期内不发自动刷新，人工点刷新也被服务端等待门槛挡住
+    await vi.advanceTimersByTimeAsync(60 * 1000)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(2)
+    await wrapper
+      .findAll('button')
+      .find((node) => node.text().includes('刷新数据'))!
+      .trigger('click')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(2)
+
+    // 再等 60s 到达 Retry-After 门槛后恢复自动刷新
+    vi.mocked(listArticles).mockResolvedValue({
+      items: [article],
+      total: 1,
+      limit: 100,
+      offset: 0,
+      sort: 'published_desc',
+      undatedExcluded: 0,
+    })
+    await vi.advanceTimersByTimeAsync(60 * 1000)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(3)
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('分类统计 500 与分类列表 429 同时失败时，仍按分类列表的 Retry-After 等待十分钟', async () => {
+    vi.useFakeTimers()
+    vi.mocked(categoryStats).mockRejectedValueOnce(new Error('统计 500'))
+    vi.mocked(listCategories).mockRejectedValueOnce(
+      new HttpError(429, '太频繁', { retryAfterSeconds: 600, retryable: true }),
+    )
+    const router = makeRouter()
+    await router.push('/')
+    await router.isReady()
+    const wrapper = mount(HomeView, { global: { plugins: [router] } })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(vi.mocked(categoryStats)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(listCategories)).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('统计 500')
+
+    // 5 分钟时仍处在分类列表要求的 600 秒等待期内，不得提前自动刷新
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(categoryStats)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(listCategories)).toHaveBeenCalledTimes(1)
+
+    // 到第 10 分钟门槛后恢复刷新
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(categoryStats)).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(listCategories)).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('区块直接重试（重试公告）也遵守 Retry-After 等待门槛，到点后恢复', async () => {
+    vi.useFakeTimers()
+    const router = makeRouter()
+    await router.push('/')
+    await router.isReady()
+    const wrapper = mount(HomeView, { global: { plugins: [router] } })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(1)
+
+    vi.mocked(listArticles).mockRejectedValueOnce(
+      new HttpError(429, '太频繁', { retryAfterSeconds: 120, retryable: true }),
+    )
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(2)
+    const retry = wrapper.findAll('button').find((node) => node.text().trim() === '重试公告')
+    expect(retry).toBeTruthy()
+    await retry!.trigger('click')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(120 * 1000)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(3)
+    wrapper.unmount()
+    vi.useRealTimers()
   })
 })

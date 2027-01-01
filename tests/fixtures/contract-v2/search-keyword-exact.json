@@ -5,7 +5,9 @@
     "query": "项目申报",
     "mode": "keyword",
     "matched_tags": [],
-    "terms": ["项目申报"],
+    "terms": [
+      "项目申报"
+    ],
     "sort": "relevance",
     "total": 1,
     "count": 1,
@@ -50,8 +52,12 @@
               "tag_confidence": 0.8,
               "title_hits": 2,
               "body_hits": 5,
-              "matched_tags": ["apply_deadline"],
-              "matched_terms": ["项目申报"]
+              "matched_tags": [
+                "apply_deadline"
+              ],
+              "matched_terms": [
+                "项目申报"
+              ]
             },
             "value_score": 0.91,
             "value_band": "high"

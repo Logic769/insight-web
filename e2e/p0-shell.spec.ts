@@ -130,7 +130,7 @@ test.describe('B 全局导航与外壳', () => {
     expect(api.count('GET', NOTIFICATIONS)).toBe(before)
   })
 
-  test('[B07] 点击未读通知：先乐观已读并跳详情，不等待标记接口；失败保留跳转', async ({ page }) => {
+  test('[B07] 点击未读通知：服务端确认后才已读并跳详情；失败保留未读可重试', async ({ page }) => {
     const api = await mockApi(page)
     api.onGet(NOTIFICATIONS, () =>
       json([notificationItem(1, { article_id: 'art-001', title: '待读通知' })], {
@@ -139,10 +139,17 @@ test.describe('B 全局导航与外壳', () => {
         limit: 10,
       }),
     )
-    api.onPost(/^\/api\/v1\/notifications\/1\/read$/, () => ({
-      delayMs: 500,
-      ...errorResponse(500, '标记已读暂不可用'),
-    }))
+    let readAttempts = 0
+    api.onPost(/^\/api\/v1\/notifications\/1\/read$/, () => {
+      readAttempts += 1
+      if (readAttempts === 1) {
+        return { delayMs: 300, ...errorResponse(500, '标记已读暂不可用') }
+      }
+      return {
+        delayMs: 150,
+        ...json({ id: 1, read: true, read_at: '2026-12-31T10:00:00Z' }),
+      }
+    })
     api.onGet(/^\/api\/v1\/articles\/art-001$/, () =>
       json(articleDetail({ article_id: 'art-001' })),
     )
@@ -151,10 +158,18 @@ test.describe('B 全局导航与外壳', () => {
     await page.locator('.nav__bell-btn').click()
     await expect(page.locator('.nav__bell-item')).toHaveCount(1)
     await page.locator('.nav__bell-item').click()
-    await page.waitForURL((url) => url.pathname === '/article/art-001', { timeout: 3000 })
-    await expect(page.locator('.head__title')).toHaveText('2026 年度重点研发计划项目申报通知')
+    // 第一次标记失败：不跳转、保留未读与角标，并给出可重试提示
+    await expect(page.locator('.nav__bell-error')).toContainText('标记已读失败')
     expect(api.count('POST', /^\/api\/v1\/notifications\/1\/read$/)).toBe(1)
-    await page.waitForTimeout(650)
+    expect(new URL(page.url()).pathname).toBe('/')
+    await expect(page.locator('.nav__badge')).toHaveText('1')
+    await expect(page.locator('.nav__bell-item')).toHaveClass(/nav__bell-item--unread/)
+    // 再次点击：服务端确认已读后才更新并跳转
+    await page.locator('.nav__bell-item').click()
+    await page.waitForURL((url) => url.pathname === '/article/art-001', { timeout: 5000 })
+    expect(api.count('POST', /^\/api\/v1\/notifications\/1\/read$/)).toBe(2)
+    await expect(page.locator('.nav__badge')).toHaveCount(0)
+    await expect(page.locator('.head__title')).toHaveText('2026 年度重点研发计划项目申报通知')
     expect(new URL(page.url()).pathname).toBe('/article/art-001')
     await expect(page.locator('.head__title')).toBeVisible()
   })

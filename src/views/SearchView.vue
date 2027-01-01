@@ -36,7 +36,8 @@ import { sourceName } from '@/constants/sources'
 import { listTags, tagName, type TagDef } from '@/api/tags'
 import { readJson, writeJson } from '@/utils/storage'
 import { STORAGE_KEYS, searchHistoryKey } from '@/utils/storageKeys'
-import { isCanceledError } from '@/api/http'
+import { HttpError, isCanceledError, recoveryActionText } from '@/api/http'
+import { safeErrorText } from '@/utils/safeMessage'
 import {
   forbiddenHint,
   forbiddenMessage,
@@ -98,6 +99,9 @@ const latest = useLatestRequest()
 /** 当前检索/浏览请求的中止器：切换关键词、筛选或卸载时取消在途请求 */
 let requestController: AbortController | null = null
 let metaController: AbortController | null = null
+const tagsError = ref('')
+const sourcesError = ref('')
+const industriesError = ref('')
 
 const keyword = ref('')
 const submitted = ref('')
@@ -346,10 +350,14 @@ const embeddingUpdatingNote = computed(() => {
 const forbiddenStatus = ref<401 | 403 | 0>(0)
 /** 同一查询上下文内刷新（筛选/翻页/排序变化）时保留旧结果并标记 refreshing */
 const refreshing = ref(false)
+/** 刷新失败但仍有上次结果可展示：保留旧数据并标 partial/stale */
+const hasStaleData = computed(() =>
+  Boolean(error.value && !forbiddenStatus.value && cards.value.length > 0),
+)
 const searchState = computed<PageState>(() => {
   if (forbiddenStatus.value) return 'forbidden'
   if (loading.value) return refreshing.value ? 'refreshing' : 'initialLoading'
-  if (error.value) return 'error'
+  if (error.value) return hasStaleData.value ? 'partial' : 'error'
   if (!submitted.value && !browseCategory.value) return 'empty'
   if (!cards.value.length) return 'empty'
   if (isLowerBoundTotal.value || loadedCount.value < totalCount.value) return 'partial'
@@ -365,7 +373,11 @@ const statusText = computed(() => {
   // 这两个都要先于「共 X 条」判断：否则状态行会用「上一次的条数」配「这一次的
   // 条件」，读起来像「确实没数据」，与同页的错误卡片自相矛盾。
   if (rangeInvalid.value) return '时间范围无效：开始日期不能晚于结束日期，请调整后再检索'
-  if (error.value) return '本次检索失败：' + error.value
+  if (error.value) {
+    return hasStaleData.value
+      ? '刷新失败，显示上次结果：' + error.value
+      : '本次检索失败：' + error.value
+  }
   const filterPart = filterSummary.value ? '（' + filterSummary.value + '）' : ''
   if (submitted.value) {
     const matched = payload.value?.matched_tags ?? []
@@ -661,12 +673,18 @@ const searchScopeKey = computed(() =>
   JSON.stringify({ q: submitted.value, browse: browseCategory.value }),
 )
 let lastLoadedScope = ''
+/** 最近一次成功的浏览结果所属的分页上下文：请求失败时恢复到它，避免旧卡片配新页码/新页大小 */
+let browseLoadedPage = 1
+let browseLoadedPageSize = 10
+/** 失败浏览请求的目标分页参数：旧结果仍显示时，重试按这个目标重发 */
+let failedBrowseTarget: { page: number; pageSize: number } | null = null
 
 async function run(): Promise<void> {
   requestController?.abort()
   const controller = new AbortController()
   requestController = controller
   const requestId = latest.next()
+  failedBrowseTarget = null
   // 自定义区间倒置：后端会返回空集，用户会误以为真的没数据；不发请求，由状态行提示接管。
   // 放在这里而不是只在日期变更时拦：改其它筛选/排序同样会走到 run()。
   if (rangeInvalid.value) {
@@ -685,6 +703,8 @@ async function run(): Promise<void> {
   const scope = searchScopeKey.value
   refreshing.value =
     scope === lastLoadedScope && Boolean(payload.value || browseItems.value.length > 0)
+  const requestedPage = page.value
+  const requestedPageSize = pageSize.value
   loading.value = true
   error.value = ''
   forbiddenStatus.value = 0
@@ -724,8 +744,8 @@ async function run(): Promise<void> {
         publishedFrom: range.from || undefined,
         publishedTo: range.to || undefined,
         sort: effectiveBrowseSort.value,
-        limit: pageSize.value,
-        offset: (page.value - 1) * pageSize.value,
+        limit: requestedPageSize,
+        offset: (requestedPage - 1) * requestedPageSize,
         signal: controller.signal,
       })
       if (!latest.isCurrent(requestId)) return
@@ -748,11 +768,13 @@ async function run(): Promise<void> {
       }))
       browseTotal.value = result.total
       browseUndated.value = result.undatedExcluded
+      browseLoadedPage = requestedPage
+      browseLoadedPageSize = requestedPageSize
       payload.value = null
       elapsedMs.value = null
       // 服务端分页：总数只有拿到结果才知道，越界时回到最后一页重取（与分类页同礼）
-      const lastPage = Math.max(1, Math.ceil(result.total / pageSize.value))
-      if (page.value > lastPage) {
+      const lastPage = Math.max(1, Math.ceil(result.total / requestedPageSize))
+      if (requestedPage > lastPage) {
         page.value = lastPage
         const nextQuery = queryOf(currentState())
         if (JSON.stringify(route.query) !== JSON.stringify(nextQuery)) {
@@ -780,18 +802,52 @@ async function run(): Promise<void> {
     refreshing.value = false
     error.value = status
       ? forbiddenMessage(status, '检索')
-      : err instanceof Error
-        ? err.message
-        : '检索失败，请稍后再试'
-    // 失败时清掉上一轮结果，避免错误态与旧卡片/旧分页并存误导用户
-    payload.value = null
-    browseItems.value = []
-    browseTotal.value = 0
-    browseUndated.value = 0
-    elapsedMs.value = null
+      : safeErrorText(
+          err,
+          err instanceof HttpError ? recoveryActionText(err) : '检索失败，请稍后再试',
+        )
+    // 已有上次结果时保留旧数据并标 stale/partial（页面横幅提示刷新失败）；没有旧数据才清空
+    if (!cards.value.length) {
+      payload.value = null
+      browseItems.value = []
+      browseTotal.value = 0
+      browseUndated.value = 0
+      elapsedMs.value = null
+    } else if (browseCategory.value && browseItems.value.length > 0) {
+      // 浏览模式保留旧页卡片时，分页显示的 page/pageSize 与 URL 也回到旧结果所属上下文；
+      // 失败请求的目标分页参数单独保存，供「重试」按原目标重发
+      failedBrowseTarget = { page: requestedPage, pageSize: requestedPageSize }
+      if (page.value !== browseLoadedPage || pageSize.value !== browseLoadedPageSize) {
+        page.value = browseLoadedPage
+        pageSize.value = browseLoadedPageSize
+        const restored = currentState()
+        appliedSignature = signatureOf(restored)
+        const nextQuery = queryOf(restored)
+        if (JSON.stringify(route.query) !== JSON.stringify(nextQuery)) {
+          void router.replace({ query: nextQuery })
+        }
+      }
+    }
   } finally {
     if (latest.isCurrent(requestId)) loading.value = false
   }
+}
+
+/** 重试失败请求：浏览分页失败时按保存的目标 page/pageSize 重发，而不是停在旧结果上下文 */
+function retryRequest(): void {
+  const target = failedBrowseTarget
+  failedBrowseTarget = null
+  if (target && browseCategory.value) {
+    page.value = target.page
+    pageSize.value = target.pageSize
+    const state = currentState()
+    appliedSignature = signatureOf(state)
+    const nextQuery = queryOf(state)
+    if (JSON.stringify(route.query) !== JSON.stringify(nextQuery)) {
+      void router.replace({ query: nextQuery })
+    }
+  }
+  void run()
 }
 
 /**
@@ -840,6 +896,7 @@ function applyFromRoute(): void {
     // 手改 URL 造出倒置区间：不发请求（后端会返回空集，用户会以为真没数据），
     // 让状态行的「时间范围无效」提示接管。
     latest.next()
+    failedBrowseTarget = null
     loading.value = false
     error.value = ''
     forbiddenStatus.value = 0
@@ -1064,25 +1121,45 @@ onMounted(() => {
   clockTimer = setInterval(() => {
     clock.value = Date.now()
   }, 60_000)
-  // 词表加载失败不影响检索，命中标签会退回显示标签 id
-  void listTags({ signal: metaSignal })
-    .then((list) => {
-      tags.value = list
-    })
-    .catch(() => undefined)
-  // 发布单位来自后端统计；失败就不展示这一组筛选，不阻塞检索本身
-  void listSources(false, { signal: metaSignal })
-    .then((list) => {
-      sources.value = list
-    })
-    .catch(() => undefined)
-  // 行业候选来自受控词表；失败就不展示这一组筛选
-  void listIndustries(false, { signal: metaSignal })
-    .then((list) => {
-      industries.value = list
-    })
-    .catch(() => undefined)
+  void metaSignal
+  // 词表/来源/行业三块各自独立加载与报错：失败不影响检索，可单块重试
+  void loadTagsMeta()
+  void loadSourcesMeta()
+  void loadIndustriesMeta()
 })
+
+async function loadTagsMeta(): Promise<void> {
+  tagsError.value = ''
+  try {
+    const list = await listTags({ signal: metaController?.signal })
+    tags.value = list
+  } catch (err) {
+    if (isCanceledError(err) || metaController?.signal.aborted) return
+    tagsError.value = safeErrorText(err, '标签词表加载失败')
+  }
+}
+
+async function loadSourcesMeta(): Promise<void> {
+  sourcesError.value = ''
+  try {
+    const list = await listSources(false, { signal: metaController?.signal })
+    sources.value = list
+  } catch (err) {
+    if (isCanceledError(err) || metaController?.signal.aborted) return
+    sourcesError.value = safeErrorText(err, '发布单位加载失败')
+  }
+}
+
+async function loadIndustriesMeta(): Promise<void> {
+  industriesError.value = ''
+  try {
+    const list = await listIndustries(false, { signal: metaController?.signal })
+    industries.value = list
+  } catch (err) {
+    if (isCanceledError(err) || metaController?.signal.aborted) return
+    industriesError.value = safeErrorText(err, '行业领域加载失败')
+  }
+}
 </script>
 
 <template>
@@ -1234,7 +1311,13 @@ onMounted(() => {
             {{ sourceName(sourceFilterOf(item)) }}
             <span class="chip__count">{{ item.count }}</span>
           </el-button>
-          <span v-if="!sources.length" class="adv-hint">暂无可选来源</span>
+          <span v-if="sourcesError" class="adv-hint adv-meta-error" role="alert">
+            发布单位加载失败：{{ sourcesError }}
+            <el-button link type="primary" class="adv-meta-retry" @click="loadSourcesMeta">
+              重试
+            </el-button>
+          </span>
+          <span v-else-if="!sources.length" class="adv-hint">暂无可选来源</span>
         </div>
       </div>
 
@@ -1254,7 +1337,13 @@ onMounted(() => {
             {{ item.name }}
             <span class="chip__count">{{ item.article_count }}</span>
           </el-button>
-          <span v-if="!industries.length" class="adv-hint">暂无可选行业</span>
+          <span v-if="industriesError" class="adv-hint adv-meta-error" role="alert">
+            行业领域加载失败：{{ industriesError }}
+            <el-button link type="primary" class="adv-meta-retry" @click="loadIndustriesMeta">
+              重试
+            </el-button>
+          </span>
+          <span v-else-if="!industries.length" class="adv-hint">暂无可选行业</span>
         </div>
       </div>
 
@@ -1316,6 +1405,11 @@ onMounted(() => {
 
     <p class="status" role="status">{{ statusText }}</p>
 
+    <p v-if="tagsError" class="adv-hint adv-meta-error" role="alert">
+      标签词表加载失败：{{ tagsError }}
+      <el-button link type="primary" class="adv-meta-retry" @click="loadTagsMeta">重试</el-button>
+    </p>
+
     <p
       v-if="searchState === 'refreshing'"
       class="block-refreshing"
@@ -1323,6 +1417,17 @@ onMounted(() => {
       aria-live="polite"
     >
       正在刷新结果，旧结果暂时保留…
+    </p>
+
+    <p
+      v-if="searchState === 'partial' && error"
+      class="block-refreshing search__stale"
+      role="alert"
+    >
+      刷新失败，显示上次结果：{{ error }}
+      <el-button link type="primary" class="search__stale-retry" @click="retryRequest"
+        >重试</el-button
+      >
     </p>
 
     <SkeletonList v-if="searchState === 'initialLoading'" :rows="5" />
@@ -1341,9 +1446,14 @@ onMounted(() => {
       </template>
     </EmptyState>
 
-    <EmptyState v-else-if="error" variant="error" title="检索失败" :description="error">
+    <EmptyState
+      v-else-if="error && searchState === 'error'"
+      variant="error"
+      title="检索失败"
+      :description="error"
+    >
       <template #action>
-        <el-button type="primary" @click="run">重试</el-button>
+        <el-button type="primary" @click="retryRequest">重试</el-button>
       </template>
     </EmptyState>
 

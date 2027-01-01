@@ -4,8 +4,12 @@
   "data": {
     "query": "项目申报",
     "mode": "keyword",
-    "matched_tags": ["apply_deadline"],
-    "terms": ["项目申报"],
+    "matched_tags": [
+      "apply_deadline"
+    ],
+    "terms": [
+      "项目申报"
+    ],
     "sort": "relevance",
     "total": 2000,
     "count": 2,
@@ -50,8 +54,12 @@
               "tag_confidence": 0.8,
               "title_hits": 2,
               "body_hits": 5,
-              "matched_tags": ["apply_deadline"],
-              "matched_terms": ["项目申报"]
+              "matched_tags": [
+                "apply_deadline"
+              ],
+              "matched_terms": [
+                "项目申报"
+              ]
             },
             "value_score": 0.91,
             "value_band": "high"
@@ -81,7 +89,9 @@
               "title_hits": 1,
               "body_hits": 2,
               "matched_tags": [],
-              "matched_terms": ["项目申报"]
+              "matched_terms": [
+                "项目申报"
+              ]
             },
             "value_score": 0.72,
             "value_band": "medium"

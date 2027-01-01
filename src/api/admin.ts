@@ -58,9 +58,10 @@ export async function listAdminUsers(params: {
   status?: string
   limit?: number
   offset?: number
-}): Promise<{ items: AdminUser[]; total: number }> {
+}, options: { signal?: AbortSignal } = {}): Promise<{ items: AdminUser[]; total: number }> {
   const payload = await http.get<{ data: AdminUser[]; meta: PageMeta }>('/v1/admin/users', {
     params,
+    ...(options.signal ? { signal: options.signal } : {}),
   })
   return { items: payload.data, total: payload.meta.total }
 }
@@ -74,12 +75,23 @@ export interface AdminUserCreate {
   must_change_password?: boolean
 }
 
+export interface AdminUserCreateResult extends AdminUser {
+  /** 首次创建才返回；幂等重放时为 null 且 temporary_password_redacted/replayed 为 true */
+  temporary_password?: string | null
+  temporary_password_redacted?: boolean
+  replayed?: boolean
+}
+
 export async function createAdminUser(
   input: AdminUserCreate,
-): Promise<AdminUser & { temporary_password?: string }> {
+  options: { idempotencyKey?: string } = {},
+): Promise<AdminUserCreateResult> {
   return http
-    .post<{ data: AdminUser & { temporary_password?: string } }>('/v1/admin/users', input, {
+    .post<{ data: AdminUserCreateResult }>('/v1/admin/users', input, {
       retries: 0,
+      ...(options.idempotencyKey
+        ? { headers: { 'Idempotency-Key': options.idempotencyKey } }
+        : {}),
     })
     .then((p) => p.data)
 }
@@ -95,17 +107,44 @@ export async function updateAdminUser(userId: number, patch: AdminUserPatch): Pr
   return http.patch<{ data: AdminUser }>(`/v1/admin/users/${userId}`, patch).then((p) => p.data)
 }
 
-export async function resetAdminPassword(userId: number): Promise<string> {
-  const payload = await http.post<{ data: { user_id: number; temporary_password: string } }>(
+export async function resetAdminPassword(
+  userId: number,
+  options: { idempotencyKey?: string } = {},
+): Promise<AdminPasswordResetResult> {
+  const payload = await http.post<{ data: AdminPasswordResetResult }>(
     `/v1/admin/users/${userId}/reset-password`,
     undefined,
-    { retries: 0 },
+    {
+      retries: 0,
+      ...(options.idempotencyKey
+        ? { headers: { 'Idempotency-Key': options.idempotencyKey } }
+        : {}),
+    },
   )
-  return payload.data.temporary_password
+  return {
+    temporary_password:
+      typeof payload.data?.temporary_password === 'string'
+        ? payload.data.temporary_password
+        : null,
+    temporary_password_redacted: payload.data?.temporary_password_redacted === true,
+    replayed: payload.data?.replayed === true,
+  }
 }
 
-export async function listAdminSites(): Promise<AdminSite[]> {
-  return http.get<{ data: AdminSite[] }>('/v1/admin/sites').then((p) => p.data)
+export interface AdminPasswordResetResult {
+  /** 首次重置返回临时密码；幂等重放时服务端只返回 null + redacted/replayed 标记 */
+  temporary_password: string | null
+  temporary_password_redacted?: boolean
+  replayed?: boolean
+}
+
+export async function listAdminSites(
+  options: { signal?: AbortSignal } = {},
+): Promise<AdminSite[]> {
+  const payload = options.signal
+    ? await http.get<{ data: AdminSite[] }>('/v1/admin/sites', { signal: options.signal })
+    : await http.get<{ data: AdminSite[] }>('/v1/admin/sites')
+  return payload.data
 }
 
 export interface AdminSiteInput {
@@ -122,7 +161,9 @@ export interface AdminSiteInput {
   date_xpath?: string
 }
 
-export async function createAdminSite(input: AdminSiteInput): Promise<AdminSite> {
+export async function createAdminSite(
+  input: AdminSiteInput,
+): Promise<AdminSite> {
   return http
     .post<{ data: AdminSite }>('/v1/admin/sites', input, { retries: 0 })
     .then((p) => p.data)
@@ -141,8 +182,16 @@ export async function deleteAdminSite(siteName: string): Promise<void> {
   await http.delete<void>(`/v1/admin/sites/${encodeURIComponent(siteName)}`, { retries: 0 })
 }
 
-export async function getAdminStats(days = 7): Promise<AdminStats> {
-  return http.get<{ data: AdminStats }>('/v1/admin/stats', { params: { days } }).then((p) => p.data)
+export async function getAdminStats(
+  days = 7,
+  options: { signal?: AbortSignal } = {},
+): Promise<AdminStats> {
+  return http
+    .get<{ data: AdminStats }>('/v1/admin/stats', {
+      params: { days },
+      ...(options.signal ? { signal: options.signal } : {}),
+    })
+    .then((p) => p.data)
 }
 
 export async function listOperationLogs(params: {
@@ -152,10 +201,10 @@ export async function listOperationLogs(params: {
   date_to?: string
   limit?: number
   offset?: number
-}): Promise<{ items: OperationLog[]; total: number }> {
+}, options: { signal?: AbortSignal } = {}): Promise<{ items: OperationLog[]; total: number }> {
   const payload = await http.get<{ data: OperationLog[]; meta: PageMeta }>(
     '/v1/admin/operation-logs',
-    { params },
+    { params, ...(options.signal ? { signal: options.signal } : {}) },
   )
   return { items: payload.data, total: payload.meta.total }
 }

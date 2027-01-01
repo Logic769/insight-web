@@ -411,6 +411,14 @@ test.describe('C 首页', () => {
           timeout === 300_000 ? 800 : timeout,
           ...args,
         )) as typeof window.setInterval
+      // 首页自动刷新改为按服务端等待可重排的 setTimeout：同样加速 5 分钟定时器
+      const realSetTimeout = window.setTimeout.bind(window)
+      window.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) =>
+        realSetTimeout(
+          handler,
+          timeout === 300_000 ? 800 : timeout,
+          ...args,
+        )) as typeof window.setTimeout
     })
     await loginAs(page, USER_A, '/')
     await expect(page.locator('.rec__item')).toContainText('新快推荐')

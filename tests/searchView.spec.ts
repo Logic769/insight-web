@@ -178,6 +178,166 @@ describe('时间范围：自定义（B3 回归）', () => {
   })
 })
 
+function makeBrowseItem(id: string) {
+  return {
+    article_id: id,
+    source: 'ctp_kjb',
+    url: 'https://example.com/' + id,
+    title: '浏览公告 ' + id,
+    published_at: '2026-11-01 09:00:00',
+    published_at_utc: '2026-11-01 01:00:00',
+    content_length: 800,
+    category: 'industry_policy',
+    category_confidence: 0.8,
+    category_engine: 'llm',
+    industry: 'next_gen_it',
+    industry_confidence: 0.8,
+    industry_engine: 'llm',
+    tag_engine: 'llm',
+    extract_engine: 'gse',
+    analyzed_at: '2026-11-01 10:00:00',
+    body: null,
+    tags: [],
+  }
+}
+
+describe('CodeRabbit 审查修复：跨模式 stale 与浏览分页失败上下文', () => {
+  it('复用旧 payload 跨到浏览模式或反过来失败时，不进入 partial/无结果空态而保持错误态', async () => {
+    // 关键词成功 -> 切浏览失败：旧 payload 不能算作浏览结果可渲染
+    const first = await mountAt('/search?q=申报')
+    expect(first.wrapper.text()).toContain('关于申报 a1 的通知')
+    vi.mocked(listArticles).mockRejectedValueOnce(new Error('浏览请求失败'))
+    await first.router.push('/search?category=industry_policy')
+    await settle()
+    expect(first.wrapper.find('.search').attributes('data-state')).toBe('error')
+    expect(first.wrapper.text()).toContain('浏览请求失败')
+    expect(first.wrapper.text()).not.toContain('刷新失败，显示上次结果')
+    expect(first.wrapper.text()).not.toContain('关于申报 a1 的通知')
+    expect(first.wrapper.text()).not.toContain('没有找到相关公告')
+    first.wrapper.unmount()
+
+    // 浏览成功 -> 切关键词失败：旧 browseItems 不能算作关键词结果可渲染
+    vi.mocked(listArticles).mockResolvedValueOnce({
+      items: [makeBrowseItem('b1')],
+      total: 1,
+      limit: 10,
+      offset: 0,
+      sort: 'published_desc',
+      undatedExcluded: 0,
+    })
+    const second = await mountAt('/search?category=industry_policy')
+    expect(second.wrapper.text()).toContain('浏览公告 b1')
+    vi.mocked(searchArticles).mockRejectedValueOnce(new Error('关键词请求失败'))
+    await second.router.push('/search?q=申报')
+    await settle()
+    expect(second.wrapper.find('.search').attributes('data-state')).toBe('error')
+    expect(second.wrapper.text()).toContain('关键词请求失败')
+    expect(second.wrapper.text()).not.toContain('刷新失败，显示上次结果')
+    expect(second.wrapper.text()).not.toContain('浏览公告 b1')
+    expect(second.wrapper.text()).not.toContain('没有找到相关公告')
+    second.wrapper.unmount()
+  })
+
+  it('浏览翻页失败：保留旧页卡片并显示旧页码/旧 URL，重试仍请求失败的目标页', async () => {
+    vi.mocked(listArticles)
+      .mockResolvedValueOnce({
+        items: [makeBrowseItem('p1')],
+        total: 25,
+        limit: 10,
+        offset: 0,
+        sort: 'published_desc',
+        undatedExcluded: 0,
+      })
+      .mockRejectedValueOnce(new Error('第 2 页失败'))
+      .mockResolvedValueOnce({
+        items: [makeBrowseItem('p2')],
+        total: 25,
+        limit: 10,
+        offset: 10,
+        sort: 'published_desc',
+        undatedExcluded: 0,
+      })
+    const { wrapper, router } = await mountAt('/search?category=industry_policy')
+    expect(wrapper.text()).toContain('浏览公告 p1')
+    expect(wrapper.find('.pager__summary').text()).toContain('第 1 / 3 页')
+
+    wrapper.findComponent(AppPager).vm.$emit('update:page', 2)
+    await settle()
+    expect(wrapper.find('.search').attributes('data-state')).toBe('partial')
+    expect(wrapper.text()).toContain('浏览公告 p1')
+    expect(wrapper.text()).toContain('第 2 页失败')
+    expect(wrapper.text()).toContain('刷新失败，显示上次结果')
+    // 分页器与 URL 必须回到旧页上下文，而不是显示目标页却配旧卡片
+    expect(wrapper.find('.pager__summary').text()).toContain('第 1 / 3 页')
+    expect(router.currentRoute.value.query.page).toBeUndefined()
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(listArticles).mock.calls[1]?.[0]).toEqual(
+      expect.objectContaining({ offset: 10, limit: 10 }),
+    )
+
+    await wrapper.find('.search__stale-retry').trigger('click')
+    await settle()
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(3)
+    expect(vi.mocked(listArticles).mock.calls[2]?.[0]).toEqual(
+      expect.objectContaining({ offset: 10, limit: 10 }),
+    )
+    expect(wrapper.text()).toContain('浏览公告 p2')
+    expect(wrapper.text()).not.toContain('浏览公告 p1')
+    expect(wrapper.find('.pager__summary').text()).toContain('第 2 / 3 页')
+    expect(wrapper.find('.search__stale').exists()).toBe(false)
+    expect(router.currentRoute.value.query.page).toBe('2')
+  })
+
+  it('浏览切换每页条数失败：分页器保留旧页大小与卡片，重试按目标页大小重发', async () => {
+    vi.mocked(listArticles)
+      .mockResolvedValueOnce({
+        items: [makeBrowseItem('s1')],
+        total: 25,
+        limit: 10,
+        offset: 0,
+        sort: 'published_desc',
+        undatedExcluded: 0,
+      })
+      .mockRejectedValueOnce(new Error('改每页失败'))
+      .mockResolvedValueOnce({
+        items: [makeBrowseItem('s2')],
+        total: 25,
+        limit: 20,
+        offset: 0,
+        sort: 'published_desc',
+        undatedExcluded: 0,
+      })
+    const { wrapper, router } = await mountAt('/search?category=industry_policy')
+    expect(wrapper.findComponent(AppPager).props('pageSize')).toBe(10)
+    expect(wrapper.text()).toContain('浏览公告 s1')
+
+    wrapper.findComponent(AppPager).vm.$emit('update:page-size', 20)
+    await settle()
+    expect(wrapper.find('.search').attributes('data-state')).toBe('partial')
+    expect(wrapper.text()).toContain('浏览公告 s1')
+    expect(wrapper.text()).toContain('改每页失败')
+    expect(wrapper.findComponent(AppPager).props('pageSize')).toBe(10)
+    expect(wrapper.find('.pager__summary').text()).toContain('第 1 / 3 页')
+    expect(router.currentRoute.value.query.size).toBeUndefined()
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(listArticles).mock.calls[1]?.[0]).toEqual(
+      expect.objectContaining({ offset: 0, limit: 20 }),
+    )
+
+    await wrapper.find('.search__stale-retry').trigger('click')
+    await settle()
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(3)
+    expect(vi.mocked(listArticles).mock.calls[2]?.[0]).toEqual(
+      expect.objectContaining({ offset: 0, limit: 20 }),
+    )
+    expect(wrapper.text()).toContain('浏览公告 s2')
+    expect(wrapper.findComponent(AppPager).props('pageSize')).toBe(20)
+    expect(wrapper.find('.pager__summary').text()).toContain('第 1 / 2 页')
+    expect(wrapper.find('.search__stale').exists()).toBe(false)
+    expect(router.currentRoute.value.query.size).toBe('20')
+  })
+})
+
 describe('卡片评分口径', () => {
   it('卡片优先使用 value_score 与 value_band，查询相关度只用于排序', async () => {
     const item = makeItem('a1', 0.95)
@@ -518,7 +678,7 @@ describe('检索页：取消在途请求、错误清理与搜索历史隔离', (
     resolveThird(makePayload([]))
   })
 
-  it('检索失败时清空旧卡片与错误态互斥；取消错误不显示为失败', async () => {
+  it('刷新失败保留旧卡片并标 stale/partial；取消错误不显示为失败', async () => {
     vi.mocked(searchArticles).mockResolvedValueOnce(makePayload([makeItem('a1')]))
     const { wrapper } = await mountAt('/search?q=申报')
     expect(wrapper.text()).toContain('关于申报 a1 的通知')
@@ -529,7 +689,11 @@ describe('检索页：取消在途请求、错误清理与搜索历史隔离', (
     await wrapper.find('form.searchbox').trigger('submit')
     await settle()
     expect(wrapper.text()).toContain('检索服务不可用')
-    expect(wrapper.text()).not.toContain('关于申报 a1 的通知')
+    // 新需求：失败时保留上次结果并标 partial，由横幅提示「刷新失败，显示上次结果」
+    expect(wrapper.text()).toContain('关于申报 a1 的通知')
+    expect(wrapper.text()).toContain('刷新失败，显示上次结果')
+    expect(wrapper.find('.search').attributes('data-state')).toBe('partial')
+    expect(wrapper.find('.search__stale-retry').exists()).toBe(true)
 
     vi.mocked(searchArticles).mockRejectedValueOnce(
       new HttpError(0, '请求已取消', { machineCode: 'canceled' }),
@@ -1001,5 +1165,58 @@ describe('检索页交互：搜索建议、历史/热词、清除与失败重试
     const { wrapper } = await mountAt('/search?category=industry_policy')
     expect(wrapper.find('.history').exists()).toBe(false)
     expect(wrapper.text()).toContain('没有找到相关公告')
+  })
+})
+
+describe('WP5 检索词表块独立错误/重试与 stale 重试', () => {
+  it('tags/sources/industries 任一失败可独立重试，不阻塞检索页', async () => {
+    vi.mocked(listTags)
+      .mockRejectedValueOnce(new Error('tags down'))
+      .mockResolvedValueOnce([
+        { id: 't1', name: '标签一', group: 'g', keywords: [], article_count: 1 },
+      ])
+    vi.mocked(listSources)
+      .mockRejectedValueOnce(new Error('sources down'))
+      .mockResolvedValueOnce([
+        { source: 'ctp_kjb', count: 1, avg_confidence: 1, latest_published_at: null },
+      ])
+    vi.mocked(listIndustries)
+      .mockRejectedValueOnce(new Error('industries down'))
+      .mockResolvedValueOnce([
+        { id: 'it', name: '信息技术', description: '', keywords: [], article_count: 1 },
+      ])
+    const { wrapper } = await mountAt('/search')
+    expect(wrapper.text()).toContain('标签词表加载失败')
+    expect(wrapper.text()).toContain('发布单位加载失败')
+    expect(wrapper.text()).toContain('行业领域加载失败')
+    const buttons = wrapper.findAll('.adv-meta-retry')
+    expect(buttons.length).toBeGreaterThanOrEqual(3)
+    for (const button of buttons) {
+      await button.trigger('click')
+      await flushPromises()
+    }
+    expect(wrapper.text()).not.toContain('标签词表加载失败')
+    expect(wrapper.text()).not.toContain('发布单位加载失败')
+    expect(wrapper.text()).not.toContain('行业领域加载失败')
+    expect(wrapper.text()).toContain('信息技术')
+  })
+
+  it('刷新失败后点重试可恢复新结果并清除 stale 提示', async () => {
+    vi.mocked(searchArticles)
+      .mockResolvedValueOnce(makePayload([makeItem('old')]))
+      .mockRejectedValueOnce(new Error('暂时不可用'))
+      .mockResolvedValueOnce(makePayload([makeItem('fresh')]))
+    const { wrapper } = await mountAt('/search?q=申报')
+    expect(wrapper.text()).toContain('关于申报 old 的通知')
+    const input = wrapper.find('#search-input')
+    await input.setValue('新词')
+    await wrapper.find('form.searchbox').trigger('submit')
+    await settle()
+    expect(wrapper.text()).toContain('关于申报 old 的通知')
+    expect(wrapper.find('.search__stale-retry').exists()).toBe(true)
+    await wrapper.find('.search__stale-retry').trigger('click')
+    await settle()
+    expect(wrapper.text()).toContain('关于申报 fresh 的通知')
+    expect(wrapper.text()).not.toContain('刷新失败，显示上次结果')
   })
 })

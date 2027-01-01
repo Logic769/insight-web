@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import { HttpError } from '@/api/http'
 
 const loginMock = vi.fn()
 const logoutMock = vi.fn()
@@ -328,6 +329,25 @@ describe('LoginView 边界补充', () => {
     const { wrapper, router } = await mountLogin('/login?redirect=/login')
     await fillAndSubmit(wrapper)
     expect(router.currentRoute.value.path).toBe('/')
+  })
+
+  it('WP5 脱敏：服务端返回内部堆栈/密钥特征时不直出原始 message', async () => {
+    loginMock.mockRejectedValue(new HttpError(401, 'Traceback (most recent call last): token=abc'))
+    const { wrapper } = await mountLogin('/login')
+    await fillAndSubmit(wrapper)
+    expect(wrapper.text()).not.toContain('Traceback')
+    expect(wrapper.text()).not.toContain('token=abc')
+    expect(wrapper.text()).toContain('登录失败')
+  })
+
+  it('WP5 traceId：401 登录失败在安全展示服务端消息的同时展示请求编号', async () => {
+    loginMock.mockRejectedValue(
+      new HttpError(401, '用户名或密码错误，还可尝试 4 次', { traceId: 'trace-login-9' }),
+    )
+    const { wrapper } = await mountLogin('/login')
+    await fillAndSubmit(wrapper)
+    expect(wrapper.find('.el-alert__title').text()).toBe('用户名或密码错误，还可尝试 4 次')
+    expect(wrapper.find('.login__trace').text()).toContain('请求编号：trace-login-9')
   })
 
   it('登录成功但路由跳转异常时显示网络异常文案（Error 与字符串两种）', async () => {

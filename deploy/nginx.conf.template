@@ -94,7 +94,10 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-API-Key $insight_api_key_header;
-        proxy_read_timeout 60s;
+        # 清单生成同步调用 LLM（后端 LLM_TIMEOUT 默认 60s）；Web 客户端等 90s、
+        # Android 读超时 120s（总请求上限 150s）。反代读超时须不低于客户端读超时预算，
+        # 避免 60s 先返回 504；125s 覆盖 Web/Android 读预算并留少量余量。
+        proxy_read_timeout 125s;
     }
 
     location ^~ /insight/assets/ {
@@ -134,7 +137,8 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-API-Key $insight_api_key_header;
-        proxy_read_timeout 60s;
+        # 与 /insight/api/ 保持一致：长耗时清单生成接口不能被 60s 默认读超时截断。
+        proxy_read_timeout 125s;
     }
 
     location / {

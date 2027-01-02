@@ -123,4 +123,21 @@ describe('nginx.conf.template X-API-Key 透传', () => {
     // 顶层 http 上下文指令不破坏 server/map 块结构
     expect(assertBalancedBlocks(render({ SERVER_NAME: 'localhost', INSIGHT_API_KEY: '' }))).toBe(4)
   })
+
+  it('两个 API 反代 location 的读超时覆盖清单生成长请求（Web 90s / Android 120s 预算）', () => {
+    const timeouts = directives.match(/proxy_read_timeout\s+([^;]+);/g) ?? []
+    expect(timeouts).toHaveLength(2)
+    for (const line of timeouts) {
+      // 后端 LLM_TIMEOUT 默认 60s 且清单生成同步执行；60s 会在客户端预算前返回 504
+      expect(line).toBe('proxy_read_timeout 125s;')
+    }
+    // 两处分别属于 /insight/api/ 与 /api/ 反代块
+    const apiBlocks = directives
+      .split(/\n\s*\n/)
+      .filter((block) => block.includes('location') && block.includes('proxy_pass'))
+    expect(apiBlocks).toHaveLength(2)
+    for (const block of apiBlocks) {
+      expect(block).toContain('proxy_read_timeout 125s;')
+    }
+  })
 })
